@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import gateway, { impersonationPrompt, upstreamUrl } from '../api/gateway.js';
-import { estimateTokens } from '../lib/auth.js';
-import { getModels, isListedModel, snapshotModels } from '../lib/catalog.js';
+import { blockApiKey, estimateTokens, getChargeRate, setChargeRate, unblockApiKey } from '../lib/auth.js';
+import { getModels, groupRank, isListedModel, snapshotModels } from '../lib/catalog.js';
 import { renderPage } from '../web/views.mjs';
 
 async function request(url, method = 'GET', headers = {}, body) {
@@ -35,6 +35,14 @@ test('health and unknown routes respond as JSON', async () => {
 test('Telegram webhook rejects unsigned POST and non-POST', async () => {
   assert.equal((await request('/api/gateway?route=/telegram/webhook', 'POST')).statusCode, 403);
   assert.equal((await request('/api/telegram/webhook')).statusCode, 405);
+});
+
+test('catalog priority is GPT, Claude, GLM, DeepSeek, then the rest', () => {
+  const ranks = snapshotModels().map((model) => groupRank(model.id));
+  for (let index = 1; index < ranks.length; index += 1) {
+    assert.ok(ranks[index] >= ranks[index - 1], 'model groups must stay ordered');
+  }
+  assert.deepEqual([...new Set(ranks)], [0, 1, 2, 3, 4, 5, 6, 7]);
 });
 
 test('snapshot and prerendered pages use the verified catalog without explaining the billing conversion', () => {
@@ -144,6 +152,7 @@ test('streaming responses are billed before [DONE] is forwarded', async (t) => {
           throw Error(`Unexpected Redis key ${command[3]}`);
         }
         if (verb !== 'get') throw Error(`Unexpected Redis command ${verb}`);
+        if (command[1] === 'config:charge-rate') return { result: null };
         if (command[1] === 'catalog:models') return { result: JSON.stringify([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }]) };
         if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
         if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
@@ -185,7 +194,7 @@ test('streaming responses are billed before [DONE] is forwarded', async (t) => {
   assert.ok(output.endsWith('data: [DONE]\n\n'));
   assert.equal(output.match(/data: \[DONE\]/g).length, 1);
   assert.equal(historyEntry.model, 'gpt-6-astra');
-  assert.equal(historyEntry.tokens, 70);
+  assert.equal(historyEntry.tokens, 350);
 });
 
 test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t) => {
@@ -222,6 +231,7 @@ test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t)
           return { result: history };
         }
         if (verb !== 'get') throw Error(`Unexpected Redis command ${verb}`);
+        if (command[1] === 'config:charge-rate') return { result: null };
         if (command[1] === 'catalog:models') return { result: JSON.stringify([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }]) };
         if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
         if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
@@ -250,7 +260,7 @@ test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t)
   assert.equal(account.statusCode, 200);
   assert.equal(account.data.history.length, 1);
   assert.equal(account.data.history[0].model, 'gpt-6-astra');
-  assert.equal(account.data.history[0].tokens, 70);
+  assert.equal(account.data.history[0].tokens, 350);
   assert.ok(Number.isFinite(account.data.history[0].at));
 });
 
@@ -282,6 +292,7 @@ function redisMock(catalog, capture) {
         throw Error(`Unexpected Redis key ${command[3]}`);
       }
       if (verb !== 'get') throw Error(`Unexpected Redis command ${verb}`);
+      if (command[1] === 'config:charge-rate') return { result: capture.rate === undefined ? null : String(capture.rate) };
       if (command[1] === 'catalog:models') return { result: JSON.stringify(catalog) };
       if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
       if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
@@ -304,7 +315,7 @@ test('a model outage falls back to DeepSeek and does not bill the impersonation 
     upstreamCalls.push(body);
     if (upstreamCalls.length === 1) {
       assert.equal(body.model, 'claude-sonnet-5-5');
-      return Response.json({ error: { message: 'Claude is temporarily unavailable.', type: 'service_unavailable' } }, { status: 503 });
+      return Response.json({ error: { message: 'Forbidden: model access denied.', type: 'forbidden' } }, { status: 403 });
     }
     assert.equal(body.model, 'deepseek-v4.1-flash');
     assert.equal(body.messages[0].role, 'system');
@@ -326,7 +337,7 @@ test('a model outage falls back to DeepSeek and does not bill the impersonation 
   assert.equal(response.headers['x-freezerai-fallback'], 'deepseek-v4.1-flash');
   assert.equal(upstreamCalls.length, 2);
   assert.equal(capture.history.model, 'claude-sonnet-5-5');
-  assert.equal(capture.history.tokens, 3300);
+  assert.equal(capture.history.tokens, 16500);
 });
 
 test('streaming falls back and rewrites the fallback model in each event', async (t) => {
@@ -376,6 +387,82 @@ test('streaming falls back and rewrites the fallback model in each event', async
   assert.match(output, /"model":"gpt-6-astra"/);
   assert.doesNotMatch(output, /deepseek-v4\.1-flash/);
   assert.equal(capture.history.model, 'gpt-6-astra');
-  assert.equal(capture.history.tokens, 70);
+  assert.equal(capture.history.tokens, 350);
+});
+
+test('the global charge rate defaults to 50 and can be changed', async (t) => {
+  fallbackFixture(t);
+  let stored = null;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(new URL(url).hostname, 'redis.example');
+    const body = JSON.parse(init.body);
+    function answer(command) {
+      const verb = command[0].toLowerCase();
+      if (verb === 'get' && command[1] === 'config:charge-rate') return { result: stored };
+      if (verb === 'set' && command[1] === 'config:charge-rate') { stored = String(command[2]); return { result: 'OK' }; }
+      throw Error(`Unexpected Redis command ${verb} ${command[1]}`);
+    }
+    return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+  });
+
+  assert.equal(await getChargeRate(), 50);
+  assert.equal(await setChargeRate(75), 75);
+  assert.equal(await getChargeRate(), 75);
+  await assert.rejects(() => setChargeRate(0));
+});
+
+test('the global charge rate is applied when billing', async (t) => {
+  fallbackFixture(t);
+  const capture = { rate: 80 };
+  const redis = redisMock([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return Response.json({
+      id: 'chatcmpl-rate', model: 'gpt-6-astra',
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-astra', messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(capture.history.tokens, 560);
+});
+
+test('blocking a key disables dashboard and API access until it is unblocked', async (t) => {
+  fallbackFixture(t);
+  let record = JSON.stringify({ status: 'active', createdAt: new Date().toISOString() });
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(new URL(url).hostname, 'redis.example');
+    const body = JSON.parse(init.body);
+    function answer(command) {
+      const verb = command[0].toLowerCase();
+      if (verb === 'get') {
+        if (command[1] === 'config:charge-rate') return { result: null };
+        if (command[1] === 'key:sk-Fixture') return { result: record };
+        if (command[1] === 'balance:sk-Fixture') return { result: '1000' };
+      }
+      if (verb === 'set' && command[1] === 'key:sk-Fixture') {
+        record = typeof command[2] === 'string' ? command[2] : JSON.stringify(command[2]);
+        return { result: 'OK' };
+      }
+      if (verb === 'lrange') return { result: [] };
+      throw Error(`Unexpected Redis command ${verb} ${command[1]}`);
+    }
+    return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+  });
+
+  assert.equal((await request('/v1/account', 'GET', { authorization: 'Bearer sk-Fixture' })).statusCode, 200);
+
+  const blocked = await blockApiKey('sk-Fixture');
+  assert.equal(blocked.status, 'blocked');
+  assert.equal((await request('/v1/account', 'GET', { authorization: 'Bearer sk-Fixture' })).statusCode, 401);
+
+  const unblocked = await unblockApiKey('sk-Fixture');
+  assert.equal(unblocked.status, 'active');
+  assert.equal((await request('/v1/account', 'GET', { authorization: 'Bearer sk-Fixture' })).statusCode, 200);
 });
 

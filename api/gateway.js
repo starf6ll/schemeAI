@@ -62,9 +62,10 @@ function errorPayload(raw) {
 }
 
 // Upstream reports model outages as a bare 5xx or as an error payload on a 4xx.
+// 403 is included because Etage returns "Forbidden" for models the key cannot reach.
 export function isModelFailure(status, payload) {
   if (!Number.isFinite(status) || status < 400) return false;
-  if ([500, 502, 503, 504, 529].includes(status)) return true;
+  if ([403, 500, 502, 503, 504, 529].includes(status)) return true;
   const message = String(payload?.error?.message || payload?.error || payload?.message || '');
   return /model/i.test(message)
     && /(unavailable|not found|not available|does not exist|disabled|temporarily|overloaded)/i.test(message);
