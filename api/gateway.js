@@ -14,7 +14,11 @@ function sendJson(res, status, payload, extra = {}) {
 
 function pathnameFrom(req) {
   const url = new URL(req.url || '/', `https://${req.headers.host || 'localhost'}`);
-  return url.pathname.replace(/^\/api/, '') || '/';
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  if (path === '/api/gateway') return url.searchParams.get('route')?.replace(/\/+$/, '') || '/';
+  if (path === '/api/telegram/webhook') return '/telegram/webhook';
+  if (path === '/models') return '/v1/models';
+  return path;
 }
 
 async function readJsonBody(req) {
@@ -33,7 +37,7 @@ function authError() {
   return { error: { message: 'A valid FreezerAI API key is required.', type: 'authentication_error', code: 'invalid_api_key' } };
 }
 
-async function accountFor(req, res) {
+async function accountFor(req, res, { requireBalance = false } = {}) {
   const apiKey = extractApiKey(req);
   if (!apiKey) {
     sendJson(res, 401, authError(), { 'www-authenticate': 'Bearer' });
@@ -45,7 +49,7 @@ async function accountFor(req, res) {
       sendJson(res, 401, authError(), { 'www-authenticate': 'Bearer' });
       return null;
     }
-    if (account.balance <= 0) {
+    if (requireBalance && account.balance <= 0) {
       sendJson(res, 402, { error: { message: 'Your FreezerAI balance is empty.', type: 'insufficient_quota', code: 'balance_exhausted' } });
       return null;
     }
@@ -251,8 +255,18 @@ async function handler(req, res) {
   res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
   if (req.method === 'OPTIONS') return res.status(204).end();
   const path = pathnameFrom(req);
-  if (path === '/telegram/webhook') return handleTelegramWebhook(req, res);
+  if (path === '/telegram/webhook') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST.' } }, { allow: 'POST' });
+    return handleTelegramWebhook(req, res);
+  }
   if (path === '/health') return sendJson(res, 200, { ok: true, service: 'freezerai' });
+
+  if (path === '/site-data/models' && req.method === 'GET') {
+    const models = await getModels();
+    return sendJson(res, 200, {
+      data: models.map(({ id, name, multiplier, source }) => ({ id, name, multiplier, source })),
+    });
+  }
 
   if (path === '/models' || path === '/v1/models') {
     const session = await accountFor(req, res);
@@ -267,21 +281,18 @@ async function handler(req, res) {
     return sendJson(res, 200, {
       object: 'account',
       balance: session.account.balance,
-      initialMillions: session.account.initialMillions,
       createdAt: session.account.createdAt,
       status: session.account.status,
-      apiKey: session.apiKey,
-      billing: { localTokensPerRealToken: 10, unit: 'our tokens', note: 'Model multiplier is applied after the 10 to 1 conversion.' },
     });
   }
 
-  if (!path.startsWith('/v1/')) return sendJson(res, 404, { error: { message: 'FreezerAI API route not found.', type: 'invalid_request_error' } });
-  const session = await accountFor(req, res);
+  if (!['/v1/chat/completions', '/v1/responses', '/v1/messages'].includes(path)) return sendJson(res, 404, { error: { message: 'FreezerAI API route not found.', type: 'invalid_request_error' } });
+  if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST for this endpoint.', type: 'invalid_request_error' } }, { allow: 'POST' });
+  const session = await accountFor(req, res, { requireBalance: true });
   if (!session) return;
   try {
     const body = await readJsonBody(req);
     if (path === '/v1/messages') return proxyAnthropic(res, body, session.apiKey);
-    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST for this endpoint.', type: 'invalid_request_error' } });
     return proxyStandard(req, res, path, body, session.apiKey);
   } catch (error) {
     return sendJson(res, 400, { error: { message: error.message, type: 'invalid_request_error' } });

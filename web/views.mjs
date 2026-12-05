@@ -1,0 +1,91 @@
+import { guides, links, words } from './content.mjs';
+
+export const escape = (text) => String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+export const icon = (id) => `<svg class="symbol" aria-hidden="true"><use href="/symbols.svg#${id}"/></svg>`;
+const mark = `<svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><path d="M24 4c1.2 0 2.2.6 2.9 1.6l7.8 11.6c1 1.5-.1 3.5-1.9 3.5H15.2c-1.8 0-2.9-2-1.9-3.5l7.8-11.6C21.8 4.6 22.8 4 24 4Z"/><path d="M24 18c1.7 0 3.2.8 4.1 2.2l12.1 18.1c1.2 1.8-.1 4.2-2.3 4.2H10.1c-2.2 0-3.5-2.4-2.3-4.2l12.1-18.1C20.8 18.8 22.3 18 24 18Z"/></svg>`;
+
+export function copyButton(value, w, { compact = false } = {}) {
+  return `<button type="button" class="${compact ? 'icon-button' : 'button quiet'}" data-copy="${escape(value)}" aria-label="${w.copy}" title="${w.copy}">${icon('content_copy')}${compact ? '' : `<span>${w.copy}</span>`}</button>`;
+}
+
+export function endpointPanel(w, base, mode, intro = true) {
+  const endpoint = mode === 'claude' ? base : `${base}/v1`;
+  return `<section class="endpoint-panel" aria-labelledby="address-title" data-ui>
+    <div><h2 id="address-title">${w.quick}</h2>${intro ? `<p>${w.quickIntro}</p>` : ''}</div>
+    <div class="endpoint-controls" data-endpoint-panel><div class="segments" data-mode="${mode}" role="group" aria-label="${w.protocol}">
+      <button type="button" data-mode-option="openai" aria-pressed="${mode === 'openai'}">OpenAI</button><button type="button" data-mode-option="claude" aria-pressed="${mode === 'claude'}">Claude Code</button>
+    </div><div class="endpoint-line"><code data-endpoint aria-live="polite" title="${escape(endpoint)}">${escape(endpoint)}</code>${copyButton(endpoint, w, { compact: true })}</div></div>
+  </section>`;
+}
+
+function shortcut(page, text, glyph, w) {
+  return `<a class="shortcut" href="${links[page]}">${icon(glyph)}<span><strong>${w[page]}</strong><span>${text}</span></span>${icon('arrow_forward')}</a>`;
+}
+
+function home(w, context) {
+  return `<section class="hero"><div class="hero-copy"><h1>${w.hero.map((line) => `<span>${line}</span>`).join('')}</h1><p>${w.intro}</p><a class="button primary" href="/dashboard">${w.dashboard}${icon('arrow_forward')}</a></div><div class="hero-art" aria-hidden="true"><img src="/winter.svg" width="720" height="480" alt="" fetchpriority="high"></div></section>
+    ${endpointPanel(w, context.base, context.mode)}
+    <nav class="shortcuts" aria-label="FreezerAI">${shortcut('models', w.modelTeaser, 'stacks', w)}${shortcut('docs', w.docsTeaser, 'terminal', w)}</nav>
+    <section class="faq" aria-labelledby="faq-title"><h2 id="faq-title">${w.faqTitle}</h2><div class="faq-list">${w.faqs.map(([q, a]) => `<details name="faq"><summary>${q}${icon('expand_more')}</summary><p>${a}</p></details>`).join('')}</div></section>`;
+}
+
+function heading(title, text) {
+  return `<div class="page-heading"><h1>${title}</h1><p>${text}</p></div>`;
+}
+
+export function catalogRows(w, models) {
+  return models.length ? models.map(({ id, name, multiplier }) => `<div class="model-row" role="row">
+    <div role="cell"><strong>${escape(name || id)}</strong><button type="button" class="model-id" data-copy="${escape(id)}" title="${w.copy}"><span>${escape(id)}</span>${icon('content_copy')}</button></div>
+    <div class="model-rate" role="cell"><span class="visually-hidden">${w.rate}: </span>×${escape(multiplier)}</div>
+  </div>`).join('') : `<p class="empty">${w.catalogEmpty}</p>`;
+}
+
+function catalog(w, context) {
+  return `${heading(w.models, w.catalogText)}<section class="catalog" aria-label="${w.models}">
+    <div class="catalog-tools"><label class="search">${icon('search')}<span class="visually-hidden">${w.search}</span><input type="search" data-search placeholder="${w.search}" autocomplete="off"></label><output class="result-count" data-count aria-live="polite">${context.models.length}</output></div>
+    <p class="notice" data-catalog-notice>${w.catalogOffline}</p>
+    <div class="model-table" role="table" aria-label="${w.models}"><div class="model-head" role="row"><span role="columnheader">${w.model}</span><span role="columnheader">${w.rate}</span></div><div data-rows role="rowgroup">${catalogRows(w, context.models)}</div></div>
+  </section>`;
+}
+
+function docs(w, context) {
+  const list = guides(context.base);
+  const ru = context.lang === 'ru';
+  return `${heading(w.docs, w.docsText)}<div class="reference">
+    <nav class="reference-nav" aria-label="${w.onThisPage}"><h2>${w.onThisPage}</h2>${list.map(({ id, title }) => `<a href="#${id}">${title}</a>`).join('')}</nav>
+    <div class="reference-body"><aside class="callout">${icon('key')}<span>${ru ? 'Задай FREEZERAI_API_KEY в той же сессии терминала, в которой запускаешь клиент. ID можно скопировать в каталоге.' : 'Set FREEZERAI_API_KEY in the same terminal session where you launch the client. Copy a model ID from the catalog.'}</span></aside>
+    ${list.map(({ id, title, reference, code, ...text }) => `<article class="guide" id="${id}"><div class="section-title"><h2>${title}</h2><a class="icon-button" href="${reference}" aria-label="${ru ? 'Документация' : 'Official docs'}: ${title}">${icon('open_in_new')}</a></div><p>${text[context.lang]}</p><div class="code-panel">${copyButton(code, w, { compact: true })}<pre><code>${escape(code)}</code></pre></div></article>`).join('')}</div>
+  </div>`;
+}
+
+export function loginForm(w) {
+  return `<section class="login-panel" aria-label="${w.signIn}"><form data-login method="post"><label for="access-key">${w.apiKey}</label>
+    <div class="login-row"><div class="key-field">${icon('key')}<input id="access-key" type="password" name="key" required spellcheck="false" autocapitalize="none" maxlength="128" placeholder="sk-…" aria-describedby="key-hint auth-status"> <button type="button" class="icon-button" data-key-visibility aria-label="${w.showKey}">${icon('visibility')}</button></div><button class="button primary" type="submit">${w.signIn}${icon('arrow_forward')}</button></div>
+    <p class="notice" id="key-hint">${w.keyHint}</p><p class="form-error" role="status" id="auth-status" data-auth-status></p></form></section>`;
+}
+
+export function accountView(w, context, account, key) {
+  const date = new Date(account.createdAt);
+  return `<div class="account-layout"><section class="balance-panel"><header><h2>${w.balance}</h2><button class="icon-button" type="button" data-refresh aria-label="${w.refresh}">${icon('refresh')}</button></header><strong class="balance-number">${new Intl.NumberFormat(context.lang).format(account.balance)}</strong>${Number.isNaN(+date) ? '' : `<p>${w.created}: ${new Intl.DateTimeFormat(context.lang, { dateStyle: 'medium' }).format(date)}</p>`}</section>
+    <section class="account-key"><h2>${w.apiKey}</h2><div class="endpoint-line"><input aria-label="${w.apiKey}" value="${escape(key)}" readonly type="password" data-account-key><button type="button" class="icon-button" data-key-visibility aria-label="${w.showKey}">${icon('visibility')}</button>${copyButton(key, w, { compact: true })}</div></section>
+    ${endpointPanel(w, context.base, context.mode, false)}
+  </div><div class="account-actions"><a class="button quiet" href="/docs">${icon('terminal')}${w.docs}</a><button type="button" class="button quiet sign-out" data-sign-out>${icon('logout')}${w.signOut}</button></div>
+  <section class="catalog account-catalog" aria-labelledby="account-models-title"><div class="section-title"><h2 id="account-models-title">${w.models}</h2><a class="icon-button" href="/models" aria-label="${w.models}">${icon('arrow_forward')}</a></div><div class="model-table" role="table" aria-label="${w.models}"><div role="rowgroup" data-account-models>${catalogRows(w, context.models.slice(0, 4))}</div></div></section><p class="form-error" role="status" data-auth-status></p>`;
+}
+
+export const pages = {
+  home, models: catalog, docs,
+  dashboard: (w) => `${heading(w.dashboard, w.dashboardText)}<div data-session>${loginForm(w)}</div>`,
+  privacy: (w) => heading(w.privacy, w.privacyText),
+  '404': (w) => `${heading(w.notFound, w.notFoundText)}<a class="button primary" href="/">${w.backHome}</a>`,
+};
+
+export function renderPage(page, context) {
+  const w = words[context.lang];
+  return `<a class="skip-link" href="#main">${w.skip}</a><header class="topbar"><div class="wrap header-grid">
+    <a class="brand" href="/" aria-label="FreezerAI">${mark}<span>FreezerAI</span></a>
+    <nav class="site-links" aria-label="FreezerAI">${['models', 'docs', 'dashboard'].map((name) => `<a href="${links[name]}"${page === name ? ' aria-current="page"' : ''}>${w[name]}</a>`).join('')}</nav>
+    <div class="preferences"><button type="button" class="language" data-language aria-label="${w.language}">${context.lang === 'ru' ? '<span class="chosen">RU</span><span>EN</span>' : '<span>RU</span><span class="chosen">EN</span>'}</button><button type="button" class="icon-button theme-button" data-theme-toggle aria-label="${w.theme}">${icon('light_mode')}${icon('dark_mode')}</button></div>
+  </div></header><main class="wrap page-${page}" id="main" tabindex="-1">${pages[page](w, context)}</main>
+  <footer class="wrap footer"><a class="footer-brand" href="/">${mark}<span>FreezerAI</span></a><span>${context.lang === 'ru' ? 'Доступ к моделям через API' : 'Model access through one API'}</span><a href="/privacy">${w.privacy}</a></footer><div class="toast" role="status" aria-live="polite" data-toast hidden></div>`;
+}

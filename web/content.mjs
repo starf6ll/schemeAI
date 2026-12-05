@@ -1,0 +1,78 @@
+export const links = { home: '/', models: '/models', docs: '/docs', dashboard: '/dashboard' };
+
+export const words = {
+  ru: {
+    home: 'Главная', models: 'Модели', docs: 'Подключение', dashboard: 'Кабинет', skip: 'К содержимому',
+    theme: 'Переключить тему', language: 'Switch to English', privacy: 'Конфиденциальность',
+    hero: ['Модели для', 'твоего кода'], intro: 'Подключи FreezerAI к Claude Code, Codex или другому клиенту. Один ключ для доступа к каталогу и балансу.',
+    modelTeaser: 'Найди нужную модель и скопируй её ID.', docsTeaser: 'Выбери клиент и скопируй настройки.',
+    quick: 'Адрес API', quickIntro: 'Выбери формат, который поддерживает твой клиент.', protocol: 'Формат API', copy: 'Скопировать', copied: 'Скопировано', copyFailed: 'Не удалось скопировать. Выдели текст вручную.',
+    faqTitle: 'Частые вопросы', faqs: [
+      ['Где взять ключ?', 'Ключ приходит после покупки на FunPay. Введи его в кабинете или укажи в настройках клиента.'],
+      ['Что делать, если закончился баланс?', 'Свяжись с продавцом через чат заказа на FunPay. После пополнения обнови кабинет.'],
+      ['Где взять ID модели?', 'Открой каталог и нажми на ID рядом с моделью. Вставь его в поле Model ID своего клиента.'],
+      ['Можно ли отправить запрос на сайте?', 'Нет. Сайт нужен для управления доступом, а запросы отправляются из твоего клиента через API.'],
+    ],
+    catalogText: 'Выбери модель и скопируй её ID для настроек клиента.', search: 'Поиск по названию или ID',
+    model: 'Модель', rate: 'Множитель', catalogOffline: 'Показан сохранённый каталог. Текущая доступность может отличаться.', catalogEmpty: 'Модели не найдены. Проверь запрос или очисти поиск.',
+    docsText: 'Выбери клиент. Скопируй настройки и укажи модель из каталога.', onThisPage: 'Клиенты',
+    dashboardText: 'Проверь баланс и скопируй настройки для своего клиента.', signIn: 'Войти', signOut: 'Выйти',
+    apiKey: 'API ключ', keyHint: 'Введи ключ из заказа на FunPay.', showKey: 'Показать ключ', hideKey: 'Скрыть ключ',
+    invalid: 'Ключ не найден. Проверь его и попробуй снова.', unavailable: 'Не удалось связаться с сервисом. Попробуй ещё раз.', loading: 'Проверяем ключ…',
+    balance: 'Доступный баланс', created: 'Ключ создан', refresh: 'Обновить',
+    privacyText: 'Тема и язык сохраняются в браузере. Вход действует в текущей вкладке; выход удаляет сохранённый в ней ключ. Не публикуй ключ и не передавай его посторонним.',
+    notFound: 'Страница не найдена', notFoundText: 'Проверь адрес или вернись на главную.', backHome: 'На главную',
+  },
+  en: {
+    home: 'Home', models: 'Models', docs: 'Setup', dashboard: 'Dashboard', skip: 'Skip to content',
+    theme: 'Toggle theme', language: 'Переключить на русский', privacy: 'Privacy',
+    hero: ['Models for', 'your code'], intro: 'Connect FreezerAI to Claude Code, Codex, or another client. Use one key to access the model catalog and your balance.',
+    modelTeaser: 'Find a model and copy its ID.', docsTeaser: 'Choose a client and copy its configuration.',
+    quick: 'API address', quickIntro: 'Choose the format your client supports.', protocol: 'API format', copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select the text to copy it manually.',
+    faqTitle: 'Common questions', faqs: [
+      ['Where do I get a key?', 'Your key is delivered after purchase on FunPay. Enter it in your dashboard or in your client settings.'],
+      ['What if my balance runs out?', 'Contact the seller in your FunPay order chat. Refresh the dashboard after the top-up.'],
+      ['Where do I find the model ID?', 'Open the catalog and click the ID next to a model. Paste it into your client’s Model ID field.'],
+      ['Can I send requests from the website?', 'No. The site manages access. Send requests from your client through the API.'],
+    ],
+    catalogText: 'Choose a model and copy its ID into your client settings.', search: 'Search by name or ID',
+    model: 'Model', rate: 'Multiplier', catalogOffline: 'Showing a saved catalog. Current availability may differ.', catalogEmpty: 'No matching models. Check or clear your search.',
+    docsText: 'Choose a client. Copy its configuration and select a model from the catalog.', onThisPage: 'Clients',
+    dashboardText: 'Check your balance and copy the settings for your client.', signIn: 'Sign in', signOut: 'Sign out',
+    apiKey: 'API key', keyHint: 'Enter the key from your FunPay order.', showKey: 'Show key', hideKey: 'Hide key',
+    invalid: 'Key not found. Check it and try again.', unavailable: 'Could not reach the service. Try again.', loading: 'Checking your key…',
+    balance: 'Available balance', created: 'Key created', refresh: 'Refresh',
+    privacyText: 'Your browser saves your theme and language. Sign-in lasts for this tab; signing out removes the key saved in it. Keep your key private.',
+    notFound: 'Page not found', notFoundText: 'Check the address or go back home.', backHome: 'Back to home',
+  },
+};
+
+export function guides(base) {
+  const v1 = `${base}/v1`;
+  return [
+    { id: 'claude', title: 'Claude Code', reference: 'https://code.claude.com/docs/en/llm-gateway-connect',
+      ru: 'Укажи адрес без /v1. Для первого запроса выбери Claude из каталога. Расширенные возможности клиента зависят от поддержки API.',
+      en: 'Use the address without /v1. For the first request, pick a Claude model from the catalog. Advanced client features depend on API support.',
+      code: `$env:ANTHROPIC_BASE_URL = "${base}"\n$env:ANTHROPIC_AUTH_TOKEN = $env:FREEZERAI_API_KEY\nclaude --model claude-sonnet-5-5` },
+    { id: 'codex', title: 'Codex', reference: 'https://developers.openai.com/codex/config-advanced',
+      ru: 'Добавь настройки в ~/.codex/config.toml и запусти Codex с переменной FREEZERAI_API_KEY. Нужна модель с поддержкой Responses API.',
+      en: 'Add this to ~/.codex/config.toml and launch Codex with FREEZERAI_API_KEY set. Choose a model that supports the Responses API.',
+      code: `model = "gpt-6.2-sol"\nmodel_provider = "freezerai"\n\n[model_providers.freezerai]\nname = "FreezerAI"\nbase_url = "${v1}"\nenv_key = "FREEZERAI_API_KEY"\nwire_api = "responses"` },
+    { id: 'opencode', title: 'OpenCode 2', reference: 'https://opencode.ai/docs/providers',
+      ru: 'Добавь провайдера в opencode.json. Для OpenCode 1 синтаксис отличается: смотри документацию своей версии.',
+      en: 'Add the provider to opencode.json. The syntax differs in OpenCode 1; see the docs for your version.',
+      code: JSON.stringify({ model: 'freezerai/claude-sonnet-5-5', providers: { freezerai: { name: 'FreezerAI', env: ['FREEZERAI_API_KEY'], package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: v1 }, models: { 'claude-sonnet-5-5': { name: 'Claude Sonnet 5.5' } } } } }, null, 2) },
+    { id: 'cursor', title: 'Cursor', reference: 'https://cursor.com/docs/settings/api-keys',
+      ru: 'Открой настройки Models и укажи ключ и Override OpenAI Base URL. Не все встроенные функции Cursor используют сторонний API.',
+      en: 'Open Models in settings and set the key and Override OpenAI Base URL. Not all built-in Cursor features use a third-party API.',
+      code: `Override OpenAI Base URL: ${v1}\nModel ID: gpt-6.2-sol` },
+    { id: 'cline', title: 'Cline', reference: 'https://docs.cline.bot/provider-config/openai-compatible',
+      ru: 'Выбери OpenAI Compatible, вставь Base URL и свой ключ. Укажи ID модели вручную, если её нет в списке.',
+      en: 'Choose OpenAI Compatible, then paste the base URL and key. Enter the model ID manually if it is not listed.',
+      code: `Provider: OpenAI Compatible\nBase URL: ${v1}\nModel ID: claude-sonnet-5-5` },
+    { id: 'aider', title: 'Aider', reference: 'https://aider.chat/docs/llms/openai-compat.html',
+      ru: 'В PowerShell задай переменные OpenAI и добавь префикс openai/ перед ID модели.',
+      en: 'In PowerShell, set the OpenAI variables and add the openai/ prefix to the model ID.',
+      code: `$env:OPENAI_API_BASE = "${v1}"\n$env:OPENAI_API_KEY = $env:FREEZERAI_API_KEY\naider --model openai/claude-sonnet-5-5` },
+  ];
+}

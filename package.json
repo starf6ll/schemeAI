@@ -5,14 +5,15 @@
   "description": "FreezerAI OpenAI and Claude compatible API gateway for Vercel and Upstash Redis",
   "type": "module",
   "scripts": {
-    "dev": "vercel dev",
-    "lint": "node --check api/[[...path]].js && node --check lib/catalog.js && node --check lib/redis.js && node --check lib/telegram.js",
-    "build": "node scripts/verify-build.mjs"
+    "dev": "npm run build && node scripts/preview.mjs",
+    "lint": "node --check api/gateway.js && node --check lib/catalog.js && node --check web/views.mjs && node --check web/ui.mjs && node --check scripts/build.mjs",
+    "build": "node scripts/build.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "@upstash/redis": "^1.35.0"
   },
   "engines": {
-    "node": ">=20"
+    "node": "22.x"
   }
 }

@@ -1,9 +1,12 @@
 {
-  "version": 2,
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
   "cleanUrls": true,
+  "trailingSlash": false,
   "functions": {
-    "api/[[...path]].js": {
-      "runtime": "nodejs20.x",
+    "api/gateway.js": {
       "maxDuration": 60
     }
   },
@@ -17,14 +20,16 @@
       ]
     }
   ],
+  "redirects": [
+    { "source": "/guide", "destination": "/docs", "permanent": true },
+    { "source": "/account", "destination": "/dashboard", "permanent": true }
+  ],
   "rewrites": [
-    {
-      "source": "/(.*)",
-      "has": [
-        { "type": "host", "value": "api\\.freezerai\\.vercel\\.app" }
-      ],
-      "destination": "/api/$1"
-    },
-    { "source": "/(.*)", "destination": "/index.html" }
+    { "source": "/models", "has": [{ "type": "host", "value": "(api\\..+|freezerai-api\\.vercel\\.app)" }], "destination": "/api/gateway?route=/v1/models" },
+    { "source": "/models", "destination": "/catalog" },
+    { "source": "/v1/:endpoint*", "destination": "/api/gateway?route=/v1/:endpoint*" },
+    { "source": "/site-data/models", "destination": "/api/gateway?route=/site-data/models" },
+    { "source": "/health", "destination": "/api/gateway?route=/health" },
+    { "source": "/api/telegram/webhook", "destination": "/api/gateway?route=/telegram/webhook" }
   ]
 }
