@@ -1,0 +1,291 @@
+import { getModels, findModel } from '../lib/catalog.js';
+import { chargeUsage, estimateTokens, extractApiKey, getAccount } from '../lib/auth.js';
+import { handleTelegramWebhook } from '../lib/telegram.js';
+
+const jsonHeaders = {
+  'content-type': 'application/json; charset=utf-8',
+  'cache-control': 'no-store',
+};
+
+function sendJson(res, status, payload, extra = {}) {
+  res.writeHead(status, { ...jsonHeaders, ...extra });
+  res.end(JSON.stringify(payload));
+}
+
+function pathnameFrom(req) {
+  const url = new URL(req.url || '/', `https://${req.headers.host || 'localhost'}`);
+  return url.pathname.replace(/^\/api/, '') || '/';
+}
+
+async function readJsonBody(req) {
+  if (req.body && typeof req.body === 'object') return req.body;
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  if (!raw) return {};
+  try { return JSON.parse(raw); } catch { throw new Error('Request body must be valid JSON'); }
+}
+
+function upstreamBase() {
+  return (process.env.UPSTREAM_BASE_URL || 'https://api.etage.one/v1').replace(/\/$/, '');
+}
+
+function authError() {
+  return { error: { message: 'A valid FreezerAI API key is required.', type: 'authentication_error', code: 'invalid_api_key' } };
+}
+
+async function accountFor(req, res) {
+  const apiKey = extractApiKey(req);
+  if (!apiKey) {
+    sendJson(res, 401, authError(), { 'www-authenticate': 'Bearer' });
+    return null;
+  }
+  try {
+    const account = await getAccount(apiKey);
+    if (!account || account.status !== 'active') {
+      sendJson(res, 401, authError(), { 'www-authenticate': 'Bearer' });
+      return null;
+    }
+    if (account.balance <= 0) {
+      sendJson(res, 402, { error: { message: 'Your FreezerAI balance is empty.', type: 'insufficient_quota', code: 'balance_exhausted' } });
+      return null;
+    }
+    return { apiKey, account };
+  } catch (error) {
+    sendJson(res, 503, { error: { message: error.message, type: 'configuration_error' } });
+    return null;
+  }
+}
+
+function normalizeUsage(usage) {
+  if (!usage) return null;
+  const input = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
+  const output = Number(usage.completion_tokens ?? usage.output_tokens ?? 0);
+  const total = Number(usage.total_tokens ?? input + output);
+  return { input_tokens: input, output_tokens: output, total_tokens: total };
+}
+
+function usageFromEvent(event) {
+  if (!event || typeof event !== 'object') return null;
+  return normalizeUsage(event.usage || event.response?.usage || event.response?.output_usage);
+}
+
+function textFromMessages(messages) {
+  return (messages || []).map((message) => {
+    if (typeof message?.content === 'string') return message.content;
+    return JSON.stringify(message?.content || '');
+  }).join(' ');
+}
+
+async function bill(apiKey, body, usage, multiplier, outputText = '') {
+  const known = normalizeUsage(usage);
+  const total = known?.total_tokens || estimateTokens(`${textFromMessages(body.messages)} ${outputText}`);
+  const result = await chargeUsage(apiKey, total, multiplier);
+  return { ...result, usage: known || { input_tokens: estimateTokens(textFromMessages(body.messages)), output_tokens: estimateTokens(outputText), total_tokens: total }, realTokens: total };
+}
+
+function commonUpstreamHeaders() {
+  return {
+    authorization: `Bearer ${process.env.ETAGE_API_KEY}`,
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+  };
+}
+
+async function fetchUpstream(path, body) {
+  return fetch(`${upstreamBase()}${path}`, {
+    method: 'POST',
+    headers: commonUpstreamHeaders(),
+    body: JSON.stringify(body),
+  });
+}
+
+function anthropicText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter((part) => part?.type === 'text').map((part) => part.text || '').join('');
+}
+
+function anthropicToOpenAI(body) {
+  const messages = [];
+  if (body.system) messages.push({ role: 'system', content: anthropicText(body.system) });
+  for (const message of body.messages || []) messages.push({ role: message.role, content: anthropicText(message.content) });
+  const converted = {
+    model: body.model,
+    messages,
+    max_tokens: body.max_tokens,
+    temperature: body.temperature,
+    top_p: body.top_p,
+    stream: Boolean(body.stream),
+  };
+  if (converted.stream) converted.stream_options = { ...(body.stream_options || {}), include_usage: true };
+  return Object.fromEntries(Object.entries(converted).filter(([, value]) => value !== undefined));
+}
+
+function openAIToAnthropic(data, requestedModel) {
+  const choice = data.choices?.[0] || {};
+  const message = choice.message || {};
+  const usage = normalizeUsage(data.usage) || { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+  return {
+    id: data.id || `msg_${Date.now()}`,
+    type: 'message',
+    role: 'assistant',
+    model: data.model || requestedModel,
+    content: [{ type: 'text', text: message.content || '' }],
+    stop_reason: choice.finish_reason === 'length' ? 'max_tokens' : choice.finish_reason === 'tool_calls' ? 'tool_use' : 'end_turn',
+    stop_sequence: null,
+    usage: { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens },
+  };
+}
+
+async function proxyStandard(req, res, path, body, apiKey) {
+  const model = await findModel(body.model || 'unknown');
+  if (!process.env.ETAGE_API_KEY) return sendJson(res, 503, { error: { message: 'ETAGE_API_KEY is not configured on the server.', type: 'configuration_error' } });
+  if (body.stream) return streamStandard(res, path, body, apiKey, model.multiplier);
+  const upstream = await fetchUpstream(path, body);
+  const raw = await upstream.text();
+  let payload;
+  try { payload = JSON.parse(raw); } catch { payload = { error: { message: raw || 'Upstream returned an invalid response.' } }; }
+  if (!upstream.ok) return sendJson(res, upstream.status, payload);
+  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.choices || payload.output || ''));
+  if (!billed.ok) return sendJson(res, 402, { error: { message: 'The response exceeded the remaining FreezerAI balance.', type: 'insufficient_quota', code: 'balance_exhausted' } });
+  return sendJson(res, 200, payload, { 'x-freezerai-charged-tokens': String(billed.chargedTokens), 'x-freezerai-remaining-tokens': String(billed.remaining) });
+}
+
+async function streamStandard(res, path, body, apiKey, multiplier) {
+  const upstream = await fetchUpstream(path, body);
+  if (!upstream.ok || !upstream.body) {
+    const error = await upstream.text();
+    return sendJson(res, upstream.status, { error: { message: error || 'Upstream request failed.' } });
+  }
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+    'x-freezerai-billing': 'charged-after-stream',
+  });
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let usage = null;
+  let outputText = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = decoder.decode(value, { stream: true });
+    res.write(chunk);
+    buffer += chunk;
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      if (!line.startsWith('data:') || line.includes('[DONE]')) continue;
+      try {
+        const event = JSON.parse(line.slice(5).trim());
+        usage ||= usageFromEvent(event);
+        const delta = event.choices?.[0]?.delta?.content;
+        if (typeof delta === 'string') outputText += delta;
+      } catch { /* partial SSE payload */ }
+    }
+  }
+  const billed = await bill(apiKey, body, usage, multiplier, outputText);
+  res.end();
+  return billed;
+}
+
+async function proxyAnthropic(res, body, apiKey) {
+  const openAIRequest = anthropicToOpenAI(body);
+  const model = await findModel(body.model || 'unknown');
+  if (!process.env.ETAGE_API_KEY) return sendJson(res, 503, { type: 'error', error: { type: 'api_error', message: 'ETAGE_API_KEY is not configured on the server.' } });
+  const upstream = await fetchUpstream('/chat/completions', openAIRequest);
+  if (!body.stream) {
+    const raw = await upstream.text();
+    let payload;
+    try { payload = JSON.parse(raw); } catch { payload = { error: { message: raw } }; }
+    if (!upstream.ok) return sendJson(res, upstream.status, { type: 'error', error: { type: 'api_error', message: payload.error?.message || 'Upstream request failed.' } });
+    const billed = await bill(apiKey, openAIRequest, payload.usage, model.multiplier, JSON.stringify(payload.choices || ''));
+    if (!billed.ok) return sendJson(res, 402, { type: 'error', error: { type: 'overloaded_error', message: 'The response exceeded the remaining FreezerAI balance.' } });
+    return sendJson(res, 200, openAIToAnthropic(payload, body.model), { 'x-freezerai-charged-tokens': String(billed.chargedTokens), 'x-freezerai-remaining-tokens': String(billed.remaining) });
+  }
+  if (!upstream.ok || !upstream.body) return sendJson(res, upstream.status, { type: 'error', error: { type: 'api_error', message: await upstream.text() } });
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-freezerai-billing': 'charged-after-stream' });
+  const messageId = `msg_${Date.now()}`;
+  res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: messageId, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })}\n\n`);
+  res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let usage = null;
+  let outputText = '';
+  let stopReason = 'end_turn';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      if (!line.startsWith('data:') || line.includes('[DONE]')) continue;
+      try {
+        const event = JSON.parse(line.slice(5).trim());
+        usage ||= usageFromEvent(event);
+        const delta = event.choices?.[0]?.delta?.content;
+        if (typeof delta === 'string' && delta) {
+          outputText += delta;
+          res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: delta } })}\n\n`);
+        }
+        if (event.choices?.[0]?.finish_reason) stopReason = event.choices[0].finish_reason === 'length' ? 'max_tokens' : 'end_turn';
+      } catch { /* partial SSE payload */ }
+    }
+  }
+  const billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText);
+  res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+  res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: billed.usage.output_tokens } })}\n\n`);
+  res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+  res.end();
+  return billed;
+}
+
+async function handler(req, res) {
+  res.setHeader('access-control-allow-origin', '*');
+  res.setHeader('access-control-allow-headers', 'Authorization, Content-Type, X-API-Key, Api-Key');
+  res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  const path = pathnameFrom(req);
+  if (path === '/telegram/webhook') return handleTelegramWebhook(req, res);
+  if (path === '/health') return sendJson(res, 200, { ok: true, service: 'freezerai' });
+
+  if (path === '/models' || path === '/v1/models') {
+    const session = await accountFor(req, res);
+    if (!session) return;
+    const models = await getModels();
+    return sendJson(res, 200, { object: 'list', data: models });
+  }
+
+  if (path === '/v1/account') {
+    const session = await accountFor(req, res);
+    if (!session) return;
+    return sendJson(res, 200, {
+      object: 'account',
+      balance: session.account.balance,
+      initialMillions: session.account.initialMillions,
+      createdAt: session.account.createdAt,
+      status: session.account.status,
+      apiKey: session.apiKey,
+      billing: { localTokensPerRealToken: 10, unit: 'our tokens', note: 'Model multiplier is applied after the 10 to 1 conversion.' },
+    });
+  }
+
+  if (!path.startsWith('/v1/')) return sendJson(res, 404, { error: { message: 'FreezerAI API route not found.', type: 'invalid_request_error' } });
+  const session = await accountFor(req, res);
+  if (!session) return;
+  try {
+    const body = await readJsonBody(req);
+    if (path === '/v1/messages') return proxyAnthropic(res, body, session.apiKey);
+    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST for this endpoint.', type: 'invalid_request_error' } });
+    return proxyStandard(req, res, path, body, session.apiKey);
+  } catch (error) {
+    return sendJson(res, 400, { error: { message: error.message, type: 'invalid_request_error' } });
+  }
+}
+
+export default handler;

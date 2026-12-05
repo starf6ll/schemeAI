@@ -1,0 +1,30 @@
+[
+  {
+    "id": "claude-sonnet-4-5",
+    "name": "Claude Sonnet 4.5",
+    "description": "Универсальная модель для разработки, анализа и ежедневных задач",
+    "multiplier": 3,
+    "source": "fallback"
+  },
+  {
+    "id": "claude-opus-4-1",
+    "name": "Claude Opus 4.1",
+    "description": "Модель для сложных рассуждений и больших инженерных задач",
+    "multiplier": 8,
+    "source": "fallback"
+  },
+  {
+    "id": "gpt-5.2-codex",
+    "name": "GPT 5.2 Codex",
+    "description": "Кодинг и агентные сценарии в OpenAI совместимых клиентах",
+    "multiplier": 5,
+    "source": "fallback"
+  },
+  {
+    "id": "deepseek-v3.2",
+    "name": "DeepSeek V3.2",
+    "description": "Экономичный вариант для больших объёмов текста и кода",
+    "multiplier": 1,
+    "source": "fallback"
+  }
+]
