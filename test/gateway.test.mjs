@@ -62,7 +62,7 @@ test('model filter recognizes namespaces, labels, aliases and spelling variants'
 });
 
 test('public catalog filters upstream responses, including an empty result', async (t) => {
-  const vars = Object.fromEntries(['ETAGE_API_KEY', 'UPSTREAM_BASE_URL', 'UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN'].map((name) => [name, process.env[name]]));
+  const vars = Object.fromEntries(['ETAGE_API_KEY', 'UPSTREAM_BASE_URL', 'KV_REST_API_URL', 'KV_REST_API_TOKEN'].map((name) => [name, process.env[name]]));
   t.after(() => {
     for (const [name, value] of Object.entries(vars)) {
       if (value === undefined) delete process.env[name];
@@ -71,8 +71,8 @@ test('public catalog filters upstream responses, including an empty result', asy
   });
   process.env.ETAGE_API_KEY = 'test-fixture';
   process.env.UPSTREAM_BASE_URL = 'https://upstream.example/v1';
-  delete process.env.UPSTASH_REDIS_REST_URL;
-  delete process.env.UPSTASH_REDIS_REST_TOKEN;
+  delete process.env.KV_REST_API_URL;
+  delete process.env.KV_REST_API_TOKEN;
   let upstreamModels = [...excluded, { id: 'gpt-6.2-sol' }];
   t.mock.method(globalThis, 'fetch', async (url) => {
     assert.equal(url, 'https://upstream.example/v1/models');
@@ -84,15 +84,15 @@ test('public catalog filters upstream responses, including an empty result', asy
 });
 
 test('a stale Redis catalog is filtered on public and authenticated routes', async (t) => {
-  const vars = Object.fromEntries(['UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN'].map((name) => [name, process.env[name]]));
+  const vars = Object.fromEntries(['KV_REST_API_URL', 'KV_REST_API_TOKEN'].map((name) => [name, process.env[name]]));
   t.after(() => {
     for (const [name, value] of Object.entries(vars)) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
   });
-  process.env.UPSTASH_REDIS_REST_URL = 'https://redis.example';
-  process.env.UPSTASH_REDIS_REST_TOKEN = 'redis-fixture';
+  process.env.KV_REST_API_URL = 'https://redis.example';
+  process.env.KV_REST_API_TOKEN = 'redis-fixture';
   let catalogReads = 0;
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     assert.equal(new URL(url).hostname, 'redis.example');

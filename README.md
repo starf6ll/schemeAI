@@ -10,8 +10,8 @@
 
 | Переменная | Значение |
 | --- | --- |
-| `UPSTASH_REDIS_REST_URL` | HTTPS REST URL Upstash |
-| `UPSTASH_REDIS_REST_TOKEN` | REST токен Upstash |
+| `KV_REST_API_URL` | HTTPS REST URL из Vercel KV / Upstash |
+| `KV_REST_API_TOKEN` | REST токен с правом записи, не read-only |
 | `ETAGE_API_KEY` | Действующий серверный ключ Etage |
 | `UPSTREAM_BASE_URL` | Необязательно; по умолчанию `https://api.etage.one/v1` |
 | `TELEGRAM_BOT_TOKEN` | Токен BotFather |
@@ -20,6 +20,8 @@
 | `MODEL_CATALOG_JSON` | Необязательный резервный каталог |
 
 Не добавляй секреты в git. Для локальной проверки можно создать `.env.local` из `.env.example`.
+
+`KV_REST_API_URL` и `KV_REST_API_TOKEN` — основные имена; старые `UPSTASH_REDIS_REST_URL` и `UPSTASH_REDIS_REST_TOKEN` продолжают работать как запасной вариант. Переменные `KV_URL`, `REDIS_URL` и `KV_REST_API_READ_ONLY_TOKEN` шлюзу не нужны: он обращается к базе по HTTPS REST, а не по TCP.
 
 ### Адреса и маршруты
 
