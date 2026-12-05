@@ -1,5 +1,5 @@
 import { words } from './content.mjs';
-import { accountView, catalogRows, icon, loginForm, renderPage } from './views.mjs';
+import { accountView, catalogRows, docsLabel, footerCaption, icon, loginForm, pages } from './views.mjs';
 
 const root = document.querySelector('#site');
 const doc = document.documentElement;
@@ -24,10 +24,11 @@ let query = '';
 let account;
 let authRequest;
 let feedbackTimer;
-let selectedDocs = '';
+let selectedDocs = page === 'docs' ? location.hash : '';
 const w = () => words[lang];
 const context = () => ({ lang, mode, base, models });
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const motionCurve = 'cubic-bezier(.22, 1, .36, 1)';
 
 // Old versions persisted the secret across browser sessions. Remove that copy.
 save('localStorage', 'freezer-api-key', '');
@@ -44,12 +45,22 @@ function updateModels() {
   rows.innerHTML = catalogRows(w(), matches);
 }
 
-function updateMode(panel) {
+function appear(node, { distance = 6, duration = 240, delay = 0 } = {}) {
+  if (!node?.animate || reducedMotion.matches) return;
+  node.getAnimations().forEach((animation) => animation.cancel());
+  node.animate([
+    { opacity: .7, transform: `translateY(${distance}px)` },
+    { opacity: 1, transform: 'none' },
+  ], { duration, delay, easing: motionCurve, fill: 'backwards' });
+}
+
+function updateMode(panel, animate = false) {
   if (!panel) return;
   panel.querySelector('.segments').dataset.mode = mode;
   for (const button of panel.querySelectorAll('[data-mode-option]')) button.setAttribute('aria-pressed', String(button.dataset.modeOption === mode));
   const endpoint = mode === 'claude' ? base : `${base}/v1`;
   const url = panel.querySelector('[data-endpoint]');
+  if (animate && url.textContent !== endpoint) appear(url, { distance: 2, duration: 180 });
   url.textContent = endpoint;
   url.title = endpoint;
   panel.querySelector('[data-copy]').dataset.copy = endpoint;
@@ -59,10 +70,37 @@ function render() {
   doc.lang = lang;
   const titles = w();
   document.title = page === 'home' ? 'FreezerAI' : `${titles[page] || titles.notFound} | FreezerAI`;
-  root.innerHTML = renderPage(page, context());
+  const language = root.querySelector('[data-language]');
+  language.dataset.locale = lang;
+  language.setAttribute('aria-label', titles.language);
+  root.querySelector('[data-theme-toggle]').setAttribute('aria-label', titles.theme);
+  root.querySelector('.skip-link').textContent = titles.skip;
+  root.querySelector('[data-footer-caption]').textContent = footerCaption(lang);
+  root.querySelector('[data-footer-privacy]').textContent = titles.privacy;
+  for (const link of root.querySelectorAll('[data-nav-page]')) {
+    const label = titles[link.dataset.navPage];
+    link.setAttribute('aria-label', label);
+    link.querySelector('.nav-label').textContent = label;
+    const short = link.querySelector('.nav-label-short');
+    if (short) short.textContent = docsLabel(lang);
+  }
+  const main = root.querySelector('main');
+  const keyDraft = main.querySelector('#access-key')?.value;
+  const openFaq = [...main.querySelectorAll('details')].findIndex((item) => item.open);
+  main.innerHTML = pages[page](titles, context());
+  if (keyDraft) main.querySelector('#access-key').value = keyDraft;
+  if (openFaq >= 0) main.querySelectorAll('details')[openFaq].open = true;
   updateModels();
   if (page === 'dashboard' && account) root.querySelector('[data-session]').innerHTML = accountView(w(), context(), account, key);
-  if (page === 'docs' && selectedDocs) root.querySelector(`.reference-nav a[href="${CSS.escape(selectedDocs)}"]`)?.setAttribute('aria-current', 'location');
+  updateDocLocation();
+  appear(main.firstElementChild, { distance: 4, duration: 200 });
+}
+
+function updateDocLocation() {
+  for (const link of root.querySelectorAll('.reference-nav a')) {
+    if (link.hash === selectedDocs) link.setAttribute('aria-current', 'location');
+    else link.removeAttribute('aria-current');
+  }
 }
 
 async function loadCatalog() {
@@ -72,9 +110,9 @@ async function loadCatalog() {
     const response = await fetch('/site-data/models', { signal: AbortSignal.timeout(8000) });
     if (!response.ok) return;
     const data = (await response.json()).data;
-    if (!Array.isArray(data) || !data.length) return;
+    if (!Array.isArray(data)) return;
     models = data;
-    catalogSynced = models.some(({ source }) => source === 'upstream' || source === 'configured');
+    catalogSynced = !models.length || models.some(({ source }) => source === 'upstream' || source === 'configured');
     updateModels();
     const accountModels = root.querySelector('[data-account-models]');
     if (accountModels) accountModels.innerHTML = catalogRows(w(), models.slice(0, 4));
@@ -99,7 +137,9 @@ async function verifyKey(candidate, { isRefresh = false } = {}) {
     key = candidate;
     account = value;
     save('sessionStorage', 'freezer-session', key);
-    root.querySelector('[data-session]').innerHTML = accountView(w(), context(), account, key);
+    const session = root.querySelector('[data-session]');
+    session.innerHTML = accountView(w(), context(), account, key);
+    if (!isRefresh) appear(session);
     loadCatalog();
     if (isRefresh) root.querySelector('[data-refresh]')?.focus();
   } catch (error) {
@@ -120,8 +160,10 @@ function feedback(message) {
   clearTimeout(feedbackTimer);
   const toast = root.querySelector('[data-toast]');
   toast.textContent = message;
-  toast.hidden = false;
-  feedbackTimer = setTimeout(() => { toast.hidden = true; }, 2200);
+  toast.setAttribute('data-visible', '');
+  const announcement = root.querySelector('[data-announcement]');
+  announcement.textContent = message;
+  feedbackTimer = setTimeout(() => { toast.removeAttribute('data-visible'); announcement.textContent = ''; }, 2200);
 }
 
 async function copyText(button) {
@@ -134,35 +176,35 @@ async function copyText(button) {
 function ripple(button, event) {
   if (!button.animate || reducedMotion.matches || button.disabled) return;
   const rect = button.getBoundingClientRect();
-  const x = event.detail === 0 ? rect.width / 2 : event.clientX - rect.left;
-  const y = event.detail === 0 ? rect.height / 2 : event.clientY - rect.top;
+  const pointer = event.type === 'pointerdown';
+  const x = pointer ? event.clientX - rect.left : rect.width / 2;
+  const y = pointer ? event.clientY - rect.top : rect.height / 2;
   const radius = Math.hypot(Math.max(x, rect.width - x), Math.max(y, rect.height - y));
-  button.classList.add('ripple-host');
   button.querySelector('.ripple-ink')?.remove();
   const circle = document.createElement('span');
   circle.className = 'ripple-ink';
   circle.setAttribute('aria-hidden', 'true');
   Object.assign(circle.style, { width: `${2 * radius}px`, height: `${2 * radius}px`, left: `${x - radius}px`, top: `${y - radius}px` });
   button.append(circle);
-  const animation = circle.animate([{ opacity: .8, transform: 'scale(.05)' }, { opacity: 0, transform: 'scale(1)' }], { duration: 420, easing: 'cubic-bezier(.22, 1, .36, 1)' });
+  const animation = circle.animate([{ opacity: .8, transform: 'scale(.05)' }, { opacity: 0, transform: 'scale(1)' }], { duration: 420, easing: motionCurve });
   animation.onfinish = () => circle.remove();
 }
 
 root.addEventListener('pointerdown', (event) => {
-  const button = event.target.closest('button, .button, summary');
-  if (event.button === 0 && button) ripple(button, event);
-});
+  const button = event.target.closest('[data-ripple]');
+  if (event.isPrimary && event.button === 0 && button) ripple(button, event);
+}, { passive: true });
 
 root.addEventListener('click', (event) => {
+  const surface = event.target.closest('[data-ripple]');
+  if (event.detail === 0 && surface) ripple(surface, event);
   const button = event.target.closest('button');
   const toc = event.target.closest('.reference-nav a');
   if (toc) {
-    root.querySelector('.reference-nav [aria-current]')?.removeAttribute('aria-current');
     selectedDocs = toc.hash;
-    toc.setAttribute('aria-current', 'location');
+    updateDocLocation();
   }
   if (!button) return;
-  if (event.detail === 0) ripple(button, event);
   if (button.hasAttribute('data-copy')) copyText(button);
   if (button.hasAttribute('data-theme-toggle')) {
     doc.dataset.theme = doc.dataset.theme === 'light' ? 'dark' : 'light';
@@ -172,12 +214,11 @@ root.addEventListener('click', (event) => {
     lang = lang === 'ru' ? 'en' : 'ru';
     save('localStorage', 'freezer-locale', lang);
     render();
-    root.querySelector('[data-language]').focus();
   }
   if (button.hasAttribute('data-mode-option')) {
     mode = button.dataset.modeOption;
     save('localStorage', 'freezer-format', mode);
-    updateMode(button.closest('[data-endpoint-panel]'));
+    updateMode(button.closest('[data-endpoint-panel]'), true);
   }
   if (button.hasAttribute('data-key-visibility')) {
     const input = button.parentElement.querySelector('input');
@@ -217,5 +258,18 @@ async function start() {
   else updateMode(root.querySelector('[data-endpoint-panel]'));
   if (page === 'models') { updateModels(); loadCatalog(); }
   if (page === 'dashboard' && key) verifyKey(key);
+  if (page === 'docs') {
+    updateDocLocation();
+    addEventListener('hashchange', () => { selectedDocs = location.hash; updateDocLocation(); });
+  }
+  const main = root.querySelector('main');
+  const featured = main.querySelector('.hero');
+  if (featured) {
+    appear(featured.querySelector('.hero-copy'));
+    appear(featured.querySelector('.hero-art'), { delay: 48 });
+  } else {
+    appear(main.firstElementChild);
+    if (!location.hash) appear(main.children[1], { delay: 48 });
+  }
 }
 start();

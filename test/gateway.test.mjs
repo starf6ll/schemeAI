@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import gateway from '../api/gateway.js';
-import { snapshotModels } from '../lib/catalog.js';
+import { getModels, isListedModel, snapshotModels } from '../lib/catalog.js';
 import { renderPage } from '../web/views.mjs';
 
-async function request(url, method = 'GET') {
+async function request(url, method = 'GET', headers = {}) {
   const res = {
     statusCode: 0, headers: {},
     setHeader(name, value) { this.headers[name] = value; },
@@ -13,7 +13,7 @@ async function request(url, method = 'GET') {
     end(body) { this.data = body && JSON.parse(body); },
     json(payload) { this.data = payload; },
   };
-  await gateway({ url, method, headers: { host: 'freezerai.vercel.app' } }, res);
+  await gateway({ url, method, headers: { host: 'freezerai.vercel.app', ...headers } }, res);
   return res;
 }
 
@@ -37,11 +37,81 @@ test('Telegram webhook rejects unsigned POST and non-POST', async () => {
 
 test('snapshot and prerendered pages use the verified catalog without explaining the billing conversion', () => {
   const models = snapshotModels();
-  assert.equal(new Set(models.map((model) => model.id)).size, 43);
+  assert.equal(new Set(models.map((model) => model.id)).size, 25);
   assert.equal(models.find((model) => model.id === 'claude-fable-5-2').multiplier, 10);
   for (const lang of ['ru', 'en']) for (const page of ['home', 'models', 'docs', 'dashboard']) {
     const html = renderPage(page, { lang, models, mode: 'openai', base: 'https://api.example.com' });
     assert.match(html, /<h1>/);
     assert.doesNotMatch(html, /наших токен|реальн\w* токен|our tokens|real token|10\s*→\s*1|<img[^>]+\.jpg/i);
   }
+});
+
+const excluded = [
+  { id: 'typesafe/jev-latest' }, { id: 'vendor/gpt-image-2.5' },
+  { id: 'model', name: 'GPT Image 2' }, { id: 'model-abiterated' },
+  { id: 'model-abliterated' }, { id: 'model-uncensored' },
+  { id: 'model-jailbreak' }, { id: 'vendor/JB-kimi' },
+];
+
+test('model filter recognizes namespaces, labels, aliases and spelling variants', () => {
+  assert.ok(excluded.every((entry) => !isListedModel(entry)));
+  assert.ok(isListedModel({ id: 'gpt-6.2-sol' }));
+  assert.ok(isListedModel({ id: 'claude-haiku-5-5' }));
+  assert.ok(isListedModel({ id: 'glm-5.3-flash' }));
+});
+
+test('public catalog filters upstream responses, including an empty result', async (t) => {
+  const vars = Object.fromEntries(['ETAGE_API_KEY', 'UPSTREAM_BASE_URL', 'UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN'].map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(vars)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.ETAGE_API_KEY = 'test-fixture';
+  process.env.UPSTREAM_BASE_URL = 'https://upstream.example/v1';
+  delete process.env.UPSTASH_REDIS_REST_URL;
+  delete process.env.UPSTASH_REDIS_REST_TOKEN;
+  let upstreamModels = [...excluded, { id: 'gpt-6.2-sol' }];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    assert.equal(url, 'https://upstream.example/v1/models');
+    return Response.json({ data: upstreamModels });
+  });
+  assert.deepEqual((await request('/site-data/models')).data.data.map(({ id }) => id), ['gpt-6.2-sol']);
+  upstreamModels = excluded;
+  assert.deepEqual(await getModels(), []);
+});
+
+test('a stale Redis catalog is filtered on public and authenticated routes', async (t) => {
+  const vars = Object.fromEntries(['UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN'].map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(vars)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.UPSTASH_REDIS_REST_URL = 'https://redis.example';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'redis-fixture';
+  let catalogReads = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(new URL(url).hostname, 'redis.example');
+    const body = JSON.parse(init.body);
+    function answer([verb, key]) {
+      assert.equal(verb.toLowerCase(), 'get');
+      if (key === 'catalog:models') {
+        catalogReads++;
+        return { result: JSON.stringify([...excluded, { id: 'gpt-6.2-sol' }]) };
+      }
+      if (key === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
+      if (key === 'balance:sk-Fixture') return { result: '10000' };
+      throw Error('Unexpected Redis command');
+    }
+    return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+  });
+  for (const path of ['/site-data/models', '/v1/models', '/models']) {
+    const response = await request(path, 'GET', { authorization: 'Bearer sk-Fixture' });
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.data.data.map(({ id }) => id), ['gpt-6.2-sol']);
+  }
+  assert.equal(catalogReads, 3);
 });
