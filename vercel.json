@@ -7,7 +7,7 @@
   "trailingSlash": false,
   "functions": {
     "api/gateway.js": {
-      "maxDuration": 60
+      "maxDuration": 300
     }
   },
   "headers": [

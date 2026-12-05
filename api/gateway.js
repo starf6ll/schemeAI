@@ -178,16 +178,14 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
   let buffer = '';
   let usage = null;
   let outputText = '';
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = decoder.decode(value, { stream: true });
-    res.write(chunk);
-    buffer += chunk;
-    const lines = buffer.split('\n');
-    buffer = lines.pop() || '';
-    for (const line of lines) {
-      if (!line.startsWith('data:') || line.includes('[DONE]')) continue;
+  let sawDone = false;
+
+  const forward = (line) => {
+    if (line.startsWith('data:') && line.includes('[DONE]')) {
+      sawDone = true;
+      return;
+    }
+    if (line.startsWith('data:')) {
       try {
         const event = JSON.parse(line.slice(5).trim());
         usage ||= usageFromEvent(event);
@@ -195,8 +193,25 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
         if (typeof delta === 'string') outputText += delta;
       } catch { /* partial SSE payload */ }
     }
+    res.write(`${line}\n`);
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let newline;
+    while ((newline = buffer.indexOf('\n')) >= 0) {
+      forward(buffer.slice(0, newline));
+      buffer = buffer.slice(newline + 1);
+    }
   }
+  buffer += decoder.decode();
+  if (buffer) forward(buffer);
+
+  // Bill before signaling completion: a client that sees [DONE] must already be charged.
   const billed = await bill(apiKey, body, usage, multiplier, outputText);
+  if (sawDone) res.write('data: [DONE]\n\n');
   res.end();
   return billed;
 }

@@ -117,6 +117,76 @@ test('a stale Redis catalog is filtered on public and authenticated routes', asy
   assert.equal(catalogReads, 2);
 });
 
+test('streaming responses are billed before [DONE] is forwarded', async (t) => {
+  const names = ['ETAGE_API_KEY', 'UPSTREAM_BASE_URL', 'KV_REST_API_URL', 'KV_REST_API_TOKEN'];
+  const vars = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(vars)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.ETAGE_API_KEY = 'test-fixture';
+  process.env.UPSTREAM_BASE_URL = 'https://upstream.example/v1';
+  process.env.KV_REST_API_URL = 'https://redis.example';
+  process.env.KV_REST_API_TOKEN = 'redis-fixture';
+
+  let historyEntry = null;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') {
+      const body = JSON.parse(init.body);
+      function answer(command) {
+        const verb = command[0].toLowerCase();
+        if (verb === 'eval') {
+          if (command[3] === 'balance:sk-Fixture') return { result: 999930 };
+          if (command[3] === 'history:sk-Fixture') { historyEntry = JSON.parse(command[4]); return { result: 1 }; }
+          throw Error(`Unexpected Redis key ${command[3]}`);
+        }
+        if (verb !== 'get') throw Error(`Unexpected Redis command ${verb}`);
+        if (command[1] === 'catalog:models') return { result: JSON.stringify([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }]) };
+        if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
+        if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
+        throw Error(`Unexpected Redis key ${command[1]}`);
+      }
+      return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+    }
+    assert.equal(url, 'https://upstream.example/v1/chat/completions');
+    const chunks = [
+      'data: {"choices":[{"delta":{"content":"Привет"}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+      'data: [DONE]\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const written = [];
+  const res = {
+    statusCode: 0, headers: {},
+    setHeader(name, value) { this.headers[name] = value; },
+    writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers); },
+    write(chunk) {
+      if (chunk.includes('[DONE]')) assert.ok(historyEntry, '[DONE] must wait for the billing record');
+      written.push(chunk);
+    },
+    end() { this.ended = true; },
+    status(code) { this.statusCode = code; return this; },
+    json(payload) { this.data = payload; },
+  };
+  await gateway({
+    url: '/v1/chat/completions', method: 'POST',
+    headers: { host: 'freezerai.vercel.app', authorization: 'Bearer sk-Fixture', 'content-type': 'application/json' },
+    body: { model: 'gpt-6-astra', stream: true, messages: [{ role: 'user', content: 'Привет' }] },
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  const output = written.join('');
+  assert.match(output, /"content":"Привет"/);
+  assert.ok(output.endsWith('data: [DONE]\n\n'));
+  assert.equal(output.match(/data: \[DONE\]/g).length, 1);
+  assert.equal(historyEntry.model, 'gpt-6-astra');
+  assert.equal(historyEntry.tokens, 70);
+});
+
 test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t) => {
   const names = ['ETAGE_API_KEY', 'UPSTREAM_BASE_URL', 'KV_REST_API_URL', 'KV_REST_API_TOKEN'];
   const vars = Object.fromEntries(names.map((name) => [name, process.env[name]]));
