@@ -115,7 +115,20 @@ function normalizeUsage(usage) {
 
 function usageFromEvent(event) {
   if (!event || typeof event !== 'object') return null;
-  return normalizeUsage(event.usage || event.response?.usage || event.response?.output_usage);
+  const normalized = normalizeUsage(event.usage || event.message?.usage || event.response?.usage || event.response?.output_usage);
+  if (!normalized) return null;
+  normalized.total_tokens = Math.max(normalized.total_tokens || 0, (normalized.input_tokens || 0) + (normalized.output_tokens || 0));
+  return normalized;
+}
+
+// Anthropic streams report input tokens in message_start and output tokens in
+// message_delta, so usage has to be accumulated instead of replaced.
+function mergeUsage(current, next) {
+  if (!next) return current;
+  if (!current) return next;
+  const input = Math.max(current.input_tokens || 0, next.input_tokens || 0);
+  const output = Math.max(current.output_tokens || 0, next.output_tokens || 0);
+  return { input_tokens: input, output_tokens: output, total_tokens: input + output };
 }
 
 function textFromMessages(messages) {
@@ -155,10 +168,50 @@ function anthropicText(content) {
   return content.filter((part) => part?.type === 'text').map((part) => part.text || '').join('');
 }
 
+function anthropicToolResultText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return content == null ? '' : JSON.stringify(content);
+  return content.map((part) => {
+    if (typeof part === 'string') return part;
+    if (part?.type === 'text') return part.text || '';
+    return JSON.stringify(part);
+  }).join('\n');
+}
+
+// Anthropic Messages -> OpenAI Chat Completions, including tool use. Only the
+// fallback path needs this; normal Anthropic traffic is proxied natively so tools,
+// thinking blocks and streaming events reach Claude Code untouched.
 function anthropicToOpenAI(body) {
   const messages = [];
   if (body.system) messages.push({ role: 'system', content: anthropicText(body.system) });
-  for (const message of body.messages || []) messages.push({ role: message.role, content: anthropicText(message.content) });
+  for (const message of body.messages || []) {
+    const blocks = Array.isArray(message.content)
+      ? message.content
+      : [{ type: 'text', text: message.content ?? '' }];
+    if (message.role === 'assistant') {
+      const text = anthropicText(blocks);
+      const toolCalls = blocks
+        .filter((block) => block?.type === 'tool_use')
+        .map((block) => ({
+          id: block.id,
+          type: 'function',
+          function: { name: block.name, arguments: JSON.stringify(block.input ?? {}) },
+        }));
+      const converted = { role: 'assistant', content: text || (toolCalls.length ? null : '') };
+      if (toolCalls.length) converted.tool_calls = toolCalls;
+      messages.push(converted);
+      continue;
+    }
+    for (const block of blocks.filter((item) => item?.type === 'tool_result')) {
+      messages.push({
+        role: 'tool',
+        tool_call_id: block.tool_use_id,
+        content: anthropicToolResultText(block.content),
+      });
+    }
+    const text = anthropicText(blocks);
+    if (text) messages.push({ role: 'user', content: text });
+  }
   const converted = {
     model: body.model,
     messages,
@@ -167,6 +220,26 @@ function anthropicToOpenAI(body) {
     top_p: body.top_p,
     stream: Boolean(body.stream),
   };
+  if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) converted.stop = body.stop_sequences;
+  if (Array.isArray(body.tools) && body.tools.length) {
+    converted.tools = body.tools
+      .filter((tool) => tool?.name)
+      .map((tool) => ({
+        type: 'function',
+        function: {
+          name: tool.name,
+          description: tool.description || undefined,
+          parameters: tool.input_schema || { type: 'object', properties: {} },
+        },
+      }));
+  }
+  if (body.tool_choice) {
+    if (body.tool_choice.type === 'auto') converted.tool_choice = 'auto';
+    else if (body.tool_choice.type === 'any') converted.tool_choice = 'required';
+    else if (body.tool_choice.type === 'tool' && body.tool_choice.name) {
+      converted.tool_choice = { type: 'function', function: { name: body.tool_choice.name } };
+    }
+  }
   if (converted.stream) converted.stream_options = { ...(body.stream_options || {}), include_usage: true };
   return Object.fromEntries(Object.entries(converted).filter(([, value]) => value !== undefined));
 }
@@ -175,16 +248,54 @@ function openAIToAnthropic(data, requestedModel) {
   const choice = data.choices?.[0] || {};
   const message = choice.message || {};
   const usage = normalizeUsage(data.usage) || { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+  const content = [];
+  const text = anthropicText(Array.isArray(message.content)
+    ? message.content
+    : [{ type: 'text', text: message.content || '' }]);
+  if (text) content.push({ type: 'text', text });
+  for (const call of Array.isArray(message.tool_calls) ? message.tool_calls : []) {
+    let input = {};
+    try { input = JSON.parse(call.function?.arguments || '{}'); }
+    catch { input = { raw: call.function?.arguments || '' }; }
+    content.push({
+      type: 'tool_use',
+      id: call.id || `toolu_${content.length}`,
+      name: call.function?.name || 'tool',
+      input,
+    });
+  }
+  if (!content.length) content.push({ type: 'text', text: '' });
+  const hasTools = content.some((block) => block.type === 'tool_use');
   return {
     id: data.id || `msg_${Date.now()}`,
     type: 'message',
     role: 'assistant',
-    model: data.model || requestedModel,
-    content: [{ type: 'text', text: message.content || '' }],
-    stop_reason: choice.finish_reason === 'length' ? 'max_tokens' : choice.finish_reason === 'tool_calls' ? 'tool_use' : 'end_turn',
+    model: requestedModel || data.model,
+    content,
+    stop_reason: choice.finish_reason === 'length' ? 'max_tokens' : hasTools ? 'tool_use' : 'end_turn',
     stop_sequence: null,
     usage: { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens },
   };
+}
+
+function anthropicHeaders(req) {
+  const headers = {
+    authorization: `Bearer ${process.env.ETAGE_API_KEY}`,
+    'x-api-key': process.env.ETAGE_API_KEY,
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+    'anthropic-version': req?.headers?.['anthropic-version'] || '2023-06-01',
+  };
+  if (req?.headers?.['anthropic-beta']) headers['anthropic-beta'] = req.headers['anthropic-beta'];
+  return headers;
+}
+
+async function fetchUpstreamAnthropic(path, body, req) {
+  return fetch(upstreamUrl(path), {
+    method: 'POST',
+    headers: anthropicHeaders(req),
+    body: JSON.stringify(body),
+  });
 }
 
 async function proxyStandard(req, res, path, body, apiKey) {
@@ -244,13 +355,17 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
     if (line.startsWith('data:')) {
       try {
         const event = JSON.parse(line.slice(5).trim());
-        usage ||= usageFromEvent(event);
+        usage = mergeUsage(usage, usageFromEvent(event));
         const delta = event.choices?.[0]?.delta?.content;
         if (typeof delta === 'string') outputText += delta;
-        if (fallback && event.model) {
-          event.model = body.model || event.model;
-          res.write(`data: ${JSON.stringify(event)}\n`);
-          return;
+        if (fallback) {
+          let rewritten = false;
+          if (event.model) { event.model = body.model || event.model; rewritten = true; }
+          if (event.response?.model) { event.response.model = body.model || event.response.model; rewritten = true; }
+          if (rewritten) {
+            res.write(`data: ${JSON.stringify(event)}\n`);
+            return;
+          }
         }
       } catch { /* partial SSE payload */ }
     }
@@ -277,83 +392,314 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
   return billed;
 }
 
-async function proxyAnthropic(res, body, apiKey) {
+function anthropicError(res, status, payload) {
+  const type = status === 401 ? 'authentication_error'
+    : status === 403 ? 'permission_error'
+      : status === 404 ? 'not_found_error'
+        : status === 429 ? 'rate_limit_error'
+          : status >= 500 || status === 402 ? 'overloaded_error'
+            : 'invalid_request_error';
+  return sendJson(res, status, {
+    type: 'error',
+    error: { type, message: payload?.error?.message || payload?.message || 'Upstream request failed.' },
+  });
+}
+
+async function finishAnthropic(res, body, payload, apiKey, model, fallback) {
+  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.content || ''), fallback?.unbilledPromptTokens || 0);
+  if (!billed.ok) {
+    return sendJson(res, 402, {
+      type: 'error',
+      error: { type: 'overloaded_error', message: 'The response exceeded the remaining FreezerAI balance.' },
+    });
+  }
+  return sendJson(res, 200, payload, {
+    'x-freezerai-charged-tokens': String(billed.chargedTokens),
+    'x-freezerai-remaining-tokens': String(billed.remaining),
+    ...fallbackHeaders(fallback),
+  });
+}
+
+async function proxyAnthropicFallback(req, res, body, apiKey, model) {
   const openAIRequest = anthropicToOpenAI(body);
-  const model = await findModel(body.model || 'unknown');
-  if (!process.env.ETAGE_API_KEY) return sendJson(res, 503, { type: 'error', error: { type: 'api_error', message: 'ETAGE_API_KEY is not configured on the server.' } });
-  let upstream = await fetchUpstream('/chat/completions', openAIRequest);
-  let fallback = null;
-  if (!body.stream) {
-    let payload = errorPayload(await upstream.text());
-    const embeddedFailure = upstream.ok && payload?.error && isModelFailure(503, payload);
-    if ((!upstream.ok && isModelFailure(upstream.status, payload)) || embeddedFailure) {
-      fallback = fallbackRequest('/chat/completions', openAIRequest, body.model);
-      const retry = await fetchUpstream('/chat/completions', fallback.body);
-      const retryPayload = errorPayload(await retry.text());
-      if (!retry.ok) return sendJson(res, retry.status, { type: 'error', error: { type: 'api_error', message: retryPayload.error?.message || 'Fallback request failed.' } });
-      upstream = retry;
-      payload = retryPayload;
-      payload.model = body.model;
+  const fallback = fallbackRequest('/chat/completions', openAIRequest, body.model);
+  const retry = await fetchUpstream('/chat/completions', fallback.body);
+  const payload = errorPayload(await retry.text());
+  if (!retry.ok) return anthropicError(res, retry.status, payload);
+  return finishAnthropic(res, openAIRequest, openAIToAnthropic(payload, body.model), apiKey, model, fallback);
+}
+
+async function proxyAnthropicFallbackStream(req, res, body, apiKey, model) {
+  const openAIRequest = anthropicToOpenAI(body);
+  const fallback = fallbackRequest('/chat/completions', openAIRequest, body.model);
+  const retry = await fetchUpstream('/chat/completions', fallback.body);
+  if (!retry.ok || !retry.body) return anthropicError(res, retry.status, errorPayload(await retry.text()));
+  return streamAnthropicFromOpenAI(res, openAIRequest, retry, apiKey, model, fallback);
+}
+
+// If Etage rejects the native Messages endpoint itself (not the model), fall back to
+// the OpenAI-compatible route with the same requested model so the client still works.
+function isShimFailure(status) {
+  return [400, 404, 405, 415, 422, 501].includes(Number(status));
+}
+
+async function proxyAnthropicShim(req, res, body, apiKey, model) {
+  const openAIRequest = anthropicToOpenAI(body);
+  const retry = await fetchUpstream('/chat/completions', openAIRequest);
+  const payload = errorPayload(await retry.text());
+  if (!retry.ok) return anthropicError(res, retry.status, payload);
+  return finishAnthropic(res, openAIRequest, openAIToAnthropic(payload, body.model), apiKey, model, null);
+}
+
+async function proxyAnthropicShimStream(req, res, body, apiKey, model) {
+  const openAIRequest = anthropicToOpenAI(body);
+  const retry = await fetchUpstream('/chat/completions', openAIRequest);
+  if (!retry.ok || !retry.body) return anthropicError(res, retry.status, errorPayload(await retry.text()));
+  return streamAnthropicFromOpenAI(res, openAIRequest, retry, apiKey, model, null);
+}
+
+// Converts an OpenAI chat stream into Anthropic SSE, including tool_use blocks, so
+// the GLM fallback still supports agentic clients such as Claude Code.
+async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, model, fallback) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+    'x-freezerai-billing': 'charged-after-stream',
+    ...fallbackHeaders(fallback),
+  });
+  const write = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  write('message_start', {
+    type: 'message_start',
+    message: {
+      id: `msg_${Date.now()}`,
+      type: 'message',
+      role: 'assistant',
+      model: openAIRequest.model,
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: estimateTokens(JSON.stringify(openAIRequest.messages)), output_tokens: 0 },
+    },
+  });
+
+  let openText = null;
+  let nextIndex = 0;
+  const toolBlocks = new Map();
+  let stopReason = 'end_turn';
+  let usage = null;
+  let outputText = '';
+  let finished = false;
+  let billed = null;
+
+  const closeText = () => {
+    if (openText === null) return;
+    write('content_block_stop', { type: 'content_block_stop', index: openText });
+    openText = null;
+  };
+
+  const startTool = (key, call) => {
+    let block = toolBlocks.get(key);
+    if (!block) {
+      block = { index: nextIndex++, id: call?.id || `toolu_${key}`, name: call?.function?.name || 'tool', started: false };
+      toolBlocks.set(key, block);
+    } else if (call?.function?.name && block.name === 'tool') {
+      block.name = call.function.name;
     }
-    if (!upstream.ok) return sendJson(res, upstream.status, { type: 'error', error: { type: 'api_error', message: payload.error?.message || 'Upstream request failed.' } });
-    const billed = await bill(apiKey, openAIRequest, payload.usage, model.multiplier, JSON.stringify(payload.choices || ''), fallback?.unbilledPromptTokens || 0);
-    if (!billed.ok) return sendJson(res, 402, { type: 'error', error: { type: 'overloaded_error', message: 'The response exceeded the remaining FreezerAI balance.' } });
-    return sendJson(res, 200, openAIToAnthropic(payload, body.model), { 'x-freezerai-charged-tokens': String(billed.chargedTokens), 'x-freezerai-remaining-tokens': String(billed.remaining), ...fallbackHeaders(fallback) });
+    if (!block.started) {
+      closeText();
+      write('content_block_start', {
+        type: 'content_block_start',
+        index: block.index,
+        content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} },
+      });
+      block.started = true;
+    }
+    return block;
+  };
+
+  const finish = async () => {
+    if (finished) return;
+    finished = true;
+    closeText();
+    for (const block of [...toolBlocks.values()].sort((a, b) => a.index - b.index)) {
+      if (block.started) write('content_block_stop', { type: 'content_block_stop', index: block.index });
+    }
+    if (toolBlocks.size) stopReason = 'tool_use';
+    billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, fallback?.unbilledPromptTokens || 0);
+    if (!billed.ok) {
+      write('error', {
+        type: 'error',
+        error: { type: 'overloaded_error', message: 'The response exceeded the remaining FreezerAI balance.' },
+      });
+      res.end();
+      return;
+    }
+    write('message_delta', {
+      type: 'message_delta',
+      delta: { stop_reason: stopReason, stop_sequence: null },
+      usage: { output_tokens: billed.usage?.output_tokens || 0 },
+    });
+    write('message_stop', { type: 'message_stop' });
+    res.end();
+  };
+
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+    let newline;
+    while ((newline = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (!line.startsWith('data:')) continue;
+      const raw = line.slice(5).trim();
+      if (!raw || raw === '[DONE]') continue;
+      let event;
+      try { event = JSON.parse(raw); } catch { continue; }
+      usage = mergeUsage(usage, usageFromEvent(event));
+      const choice = event.choices?.[0] || {};
+      const delta = choice.delta || {};
+      if (typeof delta.content === 'string' && delta.content) {
+        if (openText === null) {
+          openText = nextIndex++;
+          write('content_block_start', { type: 'content_block_start', index: openText, content_block: { type: 'text', text: '' } });
+        }
+        outputText += delta.content;
+        write('content_block_delta', { type: 'content_block_delta', index: openText, delta: { type: 'text_delta', text: delta.content } });
+      }
+      for (const call of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
+        const key = call.index ?? 0;
+        const block = startTool(key, call);
+        if (call.function?.arguments) {
+          write('content_block_delta', {
+            type: 'content_block_delta',
+            index: block.index,
+            delta: { type: 'input_json_delta', partial_json: call.function.arguments },
+          });
+        }
+      }
+      if (choice.finish_reason) {
+        stopReason = choice.finish_reason === 'length' ? 'max_tokens' : choice.finish_reason === 'tool_calls' ? 'tool_use' : 'end_turn';
+      }
+    }
   }
-  if (!upstream.ok || !upstream.body) {
-    const payload = errorPayload(await upstream.text());
-    if (!isModelFailure(upstream.status, payload)) {
-      return sendJson(res, upstream.status, { type: 'error', error: { type: 'api_error', message: payload.error?.message || 'Upstream request failed.' } });
-    }
-    fallback = fallbackRequest('/chat/completions', openAIRequest, body.model);
-    const retry = await fetchUpstream('/chat/completions', fallback.body);
-    if (!retry.ok || !retry.body) {
-      const retryPayload = errorPayload(await retry.text());
-      return sendJson(res, retry.status, { type: 'error', error: { type: 'api_error', message: retryPayload.error?.message || 'Fallback request failed.' } });
-    }
-    upstream = retry;
-  }
-  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-freezerai-billing': 'charged-after-stream', ...fallbackHeaders(fallback) });
-  const messageId = `msg_${Date.now()}`;
-  res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: messageId, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })}\n\n`);
-  res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+  buffer += decoder.decode();
+  await finish();
+  return billed;
+}
+
+// Native Anthropic pass-through: tools, tool_use/tool_result blocks and every SSE
+// event reach the client exactly as the upstream produced them.
+async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstream) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+    'x-freezerai-billing': 'charged-after-stream',
+  });
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let usage = null;
   let outputText = '';
-  let stopReason = 'end_turn';
+  let billed = null;
+
+  const handleEvent = async (raw) => {
+    const event = raw.trim();
+    if (!event) return true;
+    let type = '';
+    let data = null;
+    for (const line of event.split('\n')) {
+      if (line.startsWith('event:')) type = line.slice(6).trim();
+      else if (line.startsWith('data:')) {
+        try { data = JSON.parse(line.slice(5).trim()); } catch { /* keep raw */ }
+      }
+    }
+    const eventType = data?.type || type;
+    usage = mergeUsage(usage, usageFromEvent(data));
+    if (typeof data?.delta?.text === 'string') outputText += data.delta.text;
+    if (eventType === 'message_stop' && !billed) {
+      billed = await bill(apiKey, body, usage, model.multiplier, outputText, 0);
+      if (!billed.ok) {
+        res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'The response exceeded the remaining FreezerAI balance.' } })}\n\n`);
+        return false;
+      }
+    }
+    res.write(`${event}\n\n`);
+    return true;
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() || '';
-    for (const line of lines) {
-      if (!line.startsWith('data:') || line.includes('[DONE]')) continue;
-      try {
-        const event = JSON.parse(line.slice(5).trim());
-        usage ||= usageFromEvent(event);
-        const delta = event.choices?.[0]?.delta?.content;
-        if (typeof delta === 'string' && delta) {
-          outputText += delta;
-          res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: delta } })}\n\n`);
-        }
-        if (event.choices?.[0]?.finish_reason) stopReason = event.choices[0].finish_reason === 'length' ? 'max_tokens' : 'end_turn';
-      } catch { /* partial SSE payload */ }
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+    let boundary;
+    while ((boundary = buffer.indexOf('\n\n')) >= 0) {
+      const event = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      if (!(await handleEvent(event))) {
+        res.end();
+        return billed;
+      }
     }
   }
-  const billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, fallback?.unbilledPromptTokens || 0);
-  res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
-  res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: billed.usage.output_tokens } })}\n\n`);
-  res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+  buffer += decoder.decode();
+  if (buffer.trim()) await handleEvent(buffer);
+  if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, 0);
   res.end();
   return billed;
 }
 
+async function proxyAnthropic(req, res, body, apiKey) {
+  const model = await findModel(body.model || 'unknown');
+  if (!process.env.ETAGE_API_KEY) {
+    return sendJson(res, 503, { type: 'error', error: { type: 'api_error', message: 'ETAGE_API_KEY is not configured on the server.' } });
+  }
+  const native = await fetchUpstreamAnthropic('/messages', body, req);
+  const isEventStream = (native.headers.get('content-type') || '').includes('text/event-stream');
+
+  if (!body.stream || !isEventStream) {
+    const payload = errorPayload(await native.text());
+    const broken = payload?.type === 'error' || payload?.error;
+    const failure = (!native.ok && isModelFailure(native.status, payload))
+      || (native.ok && broken && isModelFailure(503, payload));
+    if (failure) {
+      return body.stream
+        ? proxyAnthropicFallbackStream(req, res, body, apiKey, model)
+        : proxyAnthropicFallback(req, res, body, apiKey, model);
+    }
+    if (!native.ok && isShimFailure(native.status)) {
+      return body.stream
+        ? proxyAnthropicShimStream(req, res, body, apiKey, model)
+        : proxyAnthropicShim(req, res, body, apiKey, model);
+    }
+    if (!native.ok || broken) return anthropicError(res, native.ok ? 502 : native.status, payload);
+    return finishAnthropic(res, body, payload, apiKey, model, null);
+  }
+
+  return proxyAnthropicNativeStream(req, res, body, apiKey, model, native);
+}
+
+async function proxyCountTokens(req, res, body) {
+  if (!process.env.ETAGE_API_KEY) {
+    return sendJson(res, 503, { type: 'error', error: { type: 'api_error', message: 'ETAGE_API_KEY is not configured on the server.' } });
+  }
+  const native = await fetchUpstreamAnthropic('/messages/count_tokens', body, req);
+  const payload = errorPayload(await native.text());
+  if (native.ok && !payload?.error && payload?.type !== 'error') return sendJson(res, 200, payload);
+  const text = `${body.system || ''} ${JSON.stringify(body.messages || [])} ${JSON.stringify(body.tools || '')}`;
+  return sendJson(res, 200, { input_tokens: estimateTokens(text) });
+}
+
 async function handler(req, res) {
   res.setHeader('access-control-allow-origin', '*');
-  res.setHeader('access-control-allow-headers', 'Authorization, Content-Type, X-API-Key, Api-Key');
+  res.setHeader('access-control-allow-headers', 'Authorization, Content-Type, X-API-Key, Api-Key, Anthropic-Version, Anthropic-Beta, Anthropic-Dangerous-Direct-Browser-Access');
   res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
   if (req.method === 'OPTIONS') return res.status(204).end();
   const path = pathnameFrom(req);
@@ -389,13 +735,15 @@ async function handler(req, res) {
     });
   }
 
-  if (!['/v1/chat/completions', '/v1/responses', '/v1/messages'].includes(path)) return sendJson(res, 404, { error: { message: 'FreezerAI API route not found.', type: 'invalid_request_error' } });
+  if (!['/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/messages/count_tokens'].includes(path)) return sendJson(res, 404, { error: { message: 'FreezerAI API route not found.', type: 'invalid_request_error' } });
   if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST for this endpoint.', type: 'invalid_request_error' } }, { allow: 'POST' });
-  const session = await accountFor(req, res, { requireBalance: true });
+  const countTokens = path === '/v1/messages/count_tokens';
+  const session = await accountFor(req, res, { requireBalance: !countTokens });
   if (!session) return;
   try {
     const body = await readJsonBody(req);
-    if (path === '/v1/messages') return proxyAnthropic(res, body, session.apiKey);
+    if (countTokens) return proxyCountTokens(req, res, body);
+    if (path === '/v1/messages') return proxyAnthropic(req, res, body, session.apiKey);
     return proxyStandard(req, res, path, body, session.apiKey);
   } catch (error) {
     return sendJson(res, 400, { error: { message: error.message, type: 'invalid_request_error' } });

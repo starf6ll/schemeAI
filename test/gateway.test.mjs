@@ -18,6 +18,21 @@ async function request(url, method = 'GET', headers = {}, body) {
   return res;
 }
 
+async function streamingRequest(url, headers, body, onWrite) {
+  const written = [];
+  const res = {
+    statusCode: 0, headers: {},
+    setHeader(name, value) { this.headers[name] = value; },
+    writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers); },
+    write(chunk) { onWrite?.(chunk, this); written.push(chunk); },
+    end() { this.ended = true; },
+    status(code) { this.statusCode = code; return this; },
+    json(payload) { this.data = payload; },
+  };
+  await gateway({ url, method: 'POST', headers: { host: 'freezerai.vercel.app', ...headers }, body }, res);
+  return { res, written, output: written.join('') };
+}
+
 test('model discovery is authenticated at /v1/models, while /models is not an API route', async () => {
   for (const url of ['/v1/models', '/v1/models/', '/api/gateway?route=/v1/models']) {
     const res = await request(url);
@@ -25,6 +40,7 @@ test('model discovery is authenticated at /v1/models, while /models is not an AP
     assert.equal(res.data.error.code, 'invalid_api_key');
   }
   assert.equal((await request('/models')).statusCode, 404);
+  assert.equal((await request('/v1/messages/count_tokens', 'POST')).statusCode, 401);
 });
 
 test('health and unknown routes respond as JSON', async () => {
@@ -464,5 +480,268 @@ test('blocking a key disables dashboard and API access until it is unblocked', a
   const unblocked = await unblockApiKey('sk-Fixture');
   assert.equal(unblocked.status, 'active');
   assert.equal((await request('/v1/account', 'GET', { authorization: 'Bearer sk-Fixture' })).statusCode, 200);
+});
+
+test('Anthropic traffic is proxied natively so tools reach Claude Code', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'redis.example') return redis(url, init);
+    calls.push({ path: parsed.pathname, body: JSON.parse(init.body), headers: init.headers });
+    return Response.json({
+      id: 'msg_native', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5',
+      content: [
+        { type: 'text', text: 'Читаю файл.' },
+        { type: 'tool_use', id: 'toolu_1', name: 'read', input: { path: 'a.txt' } },
+      ],
+      stop_reason: 'tool_use', stop_sequence: null,
+      usage: { input_tokens: 10, output_tokens: 4 },
+    });
+  });
+
+  const tools = [{
+    name: 'read',
+    description: 'Read a file',
+    input_schema: { type: 'object', properties: { path: { type: 'string' } } },
+  }];
+  const response = await request('/v1/messages', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json', 'anthropic-version': '2023-06-01',
+  }, { model: 'claude-sonnet-5-5', max_tokens: 100, tools, messages: [{ role: 'user', content: 'Прочитай a.txt' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, '/v1/messages');
+  assert.equal(calls[0].headers['anthropic-version'], '2023-06-01');
+  assert.deepEqual(calls[0].body.tools, tools);
+  assert.equal(response.data.content[1].type, 'tool_use');
+  assert.equal(response.data.content[1].name, 'read');
+  assert.deepEqual(response.data.content[1].input, { path: 'a.txt' });
+  assert.equal(capture.history.model, 'claude-sonnet-5-5');
+  assert.equal(capture.history.tokens, 14 * 50 * 3);
+});
+
+test('Anthropic fallback keeps tool use when Claude is unavailable', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  const promptTokens = estimateTokens(impersonationPrompt('claude-sonnet-5-5'));
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push({ path: parsed.pathname, body });
+    if (parsed.pathname === '/v1/messages') {
+      assert.equal(body.tools[0].name, 'read');
+      return Response.json({ type: 'error', error: { type: 'permission_error', message: 'Forbidden' } }, { status: 403 });
+    }
+    assert.equal(parsed.pathname, '/v1/chat/completions');
+    assert.equal(body.model, 'glm-5.3-flash');
+    assert.equal(body.messages[0].role, 'system');
+    assert.equal(body.tools[0].function.name, 'read');
+    return Response.json({
+      id: 'chatcmpl-tool', model: 'glm-5.3-flash',
+      choices: [{
+        message: {
+          role: 'assistant', content: null,
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: '{"path":"a.txt"}' } }],
+        },
+        finish_reason: 'tool_calls',
+      }],
+      usage: { prompt_tokens: promptTokens + 12, completion_tokens: 3, total_tokens: promptTokens + 15 },
+    });
+  });
+
+  const response = await request('/v1/messages', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, {
+    model: 'claude-sonnet-5-5', max_tokens: 100,
+    tools: [{ name: 'read', description: 'Read', input_schema: { type: 'object', properties: { path: { type: 'string' } } } }],
+    messages: [{ role: 'user', content: 'Прочитай a.txt' }],
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers['x-freezerai-fallback'], 'glm-5.3-flash');
+  assert.equal(response.data.model, 'claude-sonnet-5-5');
+  assert.equal(response.data.stop_reason, 'tool_use');
+  const tool = response.data.content.find((block) => block.type === 'tool_use');
+  assert.equal(tool.name, 'read');
+  assert.deepEqual(tool.input, { path: 'a.txt' });
+  assert.equal(calls.length, 2);
+  assert.equal(capture.history.tokens, 15 * 50 * 3);
+});
+
+test('Anthropic streaming passes native tool events through and bills before message_stop', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  const events = [
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}\n\n',
+    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Читаю."}}\n\n',
+    'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"a.txt\\"}"}}\n\n',
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ].map((chunk) => new TextEncoder().encode(chunk));
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return new Response(ReadableStream.from(events), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  let billedBeforeStop = false;
+  const { res, output } = await streamingRequest('/v1/messages', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, {
+    model: 'claude-sonnet-5-5', max_tokens: 100, stream: true,
+    tools: [{ name: 'read', description: 'Read', input_schema: { type: 'object', properties: { path: { type: 'string' } } } }],
+    messages: [{ role: 'user', content: 'Прочитай a.txt' }],
+  }, (chunk) => {
+    if (chunk.includes('message_stop') && chunk.includes('data:')) billedBeforeStop = Boolean(capture.history);
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers['x-freezerai-billing'], 'charged-after-stream');
+  assert.match(output, /"type":"tool_use","id":"toolu_1","name":"read"/);
+  assert.match(output, /input_json_delta/);
+  assert.equal(billedBeforeStop, true);
+  assert.equal(capture.history.tokens, 14 * 50 * 3);
+});
+
+test('Anthropic count_tokens is proxied and falls back to a local estimate', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    calls += 1;
+    if (calls === 1) return Response.json({ input_tokens: 42 });
+    return Response.json({ error: { message: 'Unavailable' } }, { status: 503 });
+  });
+
+  const body = { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] };
+  const first = await request('/v1/messages/count_tokens', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, body);
+  assert.equal(first.statusCode, 200);
+  assert.equal(first.data.input_tokens, 42);
+
+  const second = await request('/v1/messages/count_tokens', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, body);
+  assert.equal(second.statusCode, 200);
+  assert.ok(Number.isInteger(second.data.input_tokens) && second.data.input_tokens > 0);
+});
+
+test('streaming Anthropic fallback emits tool_use blocks from the OpenAI stream', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  const promptTokens = estimateTokens(impersonationPrompt('claude-sonnet-5-5'));
+  let upstreamCalls = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'redis.example') return redis(url, init);
+    upstreamCalls += 1;
+    if (parsed.pathname === '/v1/messages') {
+      return Response.json({ type: 'error', error: { type: 'overloaded_error', message: 'Temporarily unavailable' } }, { status: 503 });
+    }
+    assert.equal(parsed.pathname, '/v1/chat/completions');
+    const chunks = [
+      'data: {"choices":[{"delta":{"content":"Сейчас"}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":""}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"path\\":\\"a.txt\\"}"}}]}}]}\n\n',
+      `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":${promptTokens + 8},"completion_tokens":3,"total_tokens":${promptTokens + 11}}}\n\n`,
+      'data: [DONE]\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/messages', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, {
+    model: 'claude-sonnet-5-5', max_tokens: 100, stream: true,
+    tools: [{ name: 'read', description: 'Read', input_schema: { type: 'object', properties: { path: { type: 'string' } } } }],
+    messages: [{ role: 'user', content: 'Прочитай a.txt' }],
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers['x-freezerai-fallback'], 'glm-5.3-flash');
+  assert.match(output, /"type":"tool_use","id":"call_1","name":"read"/);
+  assert.match(output, /input_json_delta/);
+  assert.match(output, /"partial_json":"\{\\"path\\":\\"a\.txt\\"\}"/);
+  assert.match(output, /"stop_reason":"tool_use"/);
+  assert.match(output, /"model":"claude-sonnet-5-5"/);
+  assert.equal(upstreamCalls, 2);
+  assert.equal(capture.history.tokens, 11 * 50 * 3);
+});
+
+test('a broken native Anthropic endpoint falls back to the OpenAI shim', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push({ path: parsed.pathname, body });
+    if (parsed.pathname === '/v1/messages') {
+      return Response.json({ type: 'error', error: { type: 'not_found_error', message: 'Messages endpoint unsupported' } }, { status: 404 });
+    }
+    assert.equal(parsed.pathname, '/v1/chat/completions');
+    assert.equal(body.model, 'claude-sonnet-5-5');
+    return Response.json({
+      id: 'chatcmpl-shim', model: 'claude-sonnet-5-5',
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const response = await request('/v1/messages', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'claude-sonnet-5-5', max_tokens: 50, messages: [{ role: 'user', content: 'hi' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.data.content[0].text, 'ok');
+  assert.equal(response.headers['x-freezerai-fallback'], undefined);
+  assert.equal(calls.length, 2);
+  assert.equal(capture.history.tokens, 7 * 50 * 3);
+});
+
+test('OpenAI tools are forwarded untouched for agentic clients', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }], capture);
+  let seen;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    seen = JSON.parse(init.body);
+    return Response.json({
+      id: 'chatcmpl-tools', model: 'gpt-6-astra',
+      choices: [{
+        message: {
+          role: 'assistant', content: null,
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'shell', arguments: '{"cmd":"ls"}' } }],
+        },
+        finish_reason: 'tool_calls',
+      }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const tools = [{ type: 'function', function: { name: 'shell', parameters: { type: 'object', properties: { cmd: { type: 'string' } } } } }];
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-astra', tools, messages: [{ role: 'user', content: 'list files' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(seen.tools, tools);
+  assert.equal(response.data.choices[0].message.tool_calls[0].function.name, 'shell');
 });
 

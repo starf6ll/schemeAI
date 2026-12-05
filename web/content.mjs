@@ -63,8 +63,8 @@ export function guides(base, models = []) {
   const codexProfiles = models.map(({ id }) => `[profiles.${profileName(id)}]\nmodel = "${id}"\nmodel_provider = "freezerai"`).join('\n\n');
   return [
     { id: 'claude', title: 'Claude Code', reference: 'https://code.claude.com/docs/en/llm-gateway-connect',
-      ru: 'Укажи адрес без /v1. В сниппете перечислены все модели каталога: замени ID после --model на нужный. Расширенные возможности клиента зависят от поддержки API.',
-      en: 'Use the address without /v1. The snippet lists every catalog model: replace the ID after --model with the one you need. Advanced client features depend on API support.',
+      ru: 'Укажи адрес без /v1 — Claude Code сам добавит /v1/messages. Инструменты, блоки tool_use/tool_result и потоковая передача идут нативно, поэтому агентские функции работают. В сниппете перечислены все модели каталога: замени ID после --model на нужный.',
+      en: 'Use the address without /v1 — Claude Code appends /v1/messages itself. Tools, tool_use/tool_result blocks, and streaming pass through natively, so agentic features work. The snippet lists every catalog model: replace the ID after --model with the one you need.',
       code: `$env:ANTHROPIC_BASE_URL = "${base}"\n$env:ANTHROPIC_AUTH_TOKEN = $env:FREEZERAI_API_KEY\nclaude --model claude-sonnet-5-5\n\n# All model IDs:\n${commented}` },
     { id: 'codex', title: 'Codex', reference: 'https://developers.openai.com/codex/config-advanced',
       ru: 'Добавь настройки в ~/.codex/config.toml и запусти Codex с переменной FREEZERAI_API_KEY. В файле уже есть профиль для каждой модели каталога: codex --profile <имя>.',
