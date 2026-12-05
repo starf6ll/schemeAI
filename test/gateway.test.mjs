@@ -135,19 +135,28 @@ test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t)
   assert.equal(upstreamUrl('/v1/responses'), 'https://upstream.example/v1/responses');
 
   const upstreamCalls = [];
+  const history = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (new URL(url).hostname === 'redis.example') {
       const body = JSON.parse(init.body);
       function answer(command) {
-        if (command[0].toLowerCase() === 'eval') return { result: 999860 };
-        if (command[0].toLowerCase() !== 'get') throw Error(`Unexpected Redis command ${command[0]}`);
+        const verb = command[0].toLowerCase();
+        if (verb === 'eval') {
+          if (command[3] === 'balance:sk-Fixture') return { result: 999860 };
+          if (command[3] === 'history:sk-Fixture') { history.unshift(command[4]); return { result: 1 }; }
+          throw Error(`Unexpected Redis key ${command[3]}`);
+        }
+        if (verb === 'lrange') {
+          assert.equal(command[1], 'history:sk-Fixture');
+          return { result: history };
+        }
+        if (verb !== 'get') throw Error(`Unexpected Redis command ${verb}`);
         if (command[1] === 'catalog:models') return { result: JSON.stringify([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }]) };
         if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
         if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
         throw Error(`Unexpected Redis key ${command[1]}`);
       }
-      const commands = Array.isArray(body[0]) ? body : [body];
-      return Response.json(commands.map(answer));
+      return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
     }
     upstreamCalls.push(url);
     assert.equal(url, 'https://upstream.example/v1/chat/completions');
@@ -165,4 +174,11 @@ test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t)
   assert.equal(response.statusCode, 200);
   assert.equal(response.data.choices[0].message.content, 'Привет');
   assert.deepEqual(upstreamCalls, ['https://upstream.example/v1/chat/completions']);
+
+  const account = await request('/v1/account', 'GET', { authorization: 'Bearer sk-Fixture' });
+  assert.equal(account.statusCode, 200);
+  assert.equal(account.data.history.length, 1);
+  assert.equal(account.data.history[0].model, 'gpt-6-astra');
+  assert.equal(account.data.history[0].tokens, 70);
+  assert.ok(Number.isFinite(account.data.history[0].at));
 });

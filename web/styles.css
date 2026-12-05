@@ -207,10 +207,22 @@ pre { font-size: .875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .account-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap); }
 .account-layout .endpoint-panel { grid-column: 1 / -1; }
 .balance-panel { background: var(--raised); }
+.balance-panel header { align-items: start; }
+.balance-panel header .icon-button { position: relative; min-height: 26px; width: 26px; flex-basis: 26px; border-radius: 50%; }
+.balance-panel header .icon-button::after { content: ''; position: absolute; inset: -9px; }
 .balance-number { font-size: 2.5rem; font-weight: 700; line-height: 1.2; color: var(--text); overflow-wrap: anywhere; }
 .balance-panel p { margin-top: 8px; font-size: .875rem; }
 .account-key h2 { margin-bottom: 8px; }
 .account-actions { margin-top: var(--gap); display: flex; flex-wrap: wrap; gap: 8px; }
+.history { margin-top: var(--gap); padding: var(--panel); background: var(--surface); border-radius: var(--radius); min-width: 0; }
+.history-table { margin-top: 12px; }
+.history-head, .history-row { display: grid; grid-template-columns: 168px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-width: 0; }
+.history-head { color: var(--muted); padding-block: 8px; font-size: .875rem; }
+.history-row { padding-block: 12px; border-top: 1px solid var(--line); }
+.history-row time { color: var(--muted); font-size: .875rem; font-variant-numeric: tabular-nums; }
+.history-model { min-width: 0; font-size: .875rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.history-tokens { text-align: right; font-variant-numeric: tabular-nums; }
+.history-empty { margin-top: 8px; font-size: .875rem; }
 .account-catalog { margin-top: var(--gap); }
 .account-catalog .model-table { margin-top: 8px; }
 .sign-out { margin-left: auto; }
@@ -244,6 +256,14 @@ pre { font-size: .875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   .reference-nav a { background: var(--raised); }
   .shortcuts { grid-template-columns: 1fr; }
   .footer-caption { grid-column: 1 / -1; grid-row: 2; justify-self: start; text-align: start; }
+}
+@media (max-width: 560px) {
+  .history-head { display: none; }
+  .history-table { margin-top: 8px; }
+  .history-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "date tokens" "model model"; gap: 4px 12px; }
+  .history-row time { grid-area: date; }
+  .history-model { grid-area: model; white-space: normal; overflow-wrap: anywhere; }
+  .history-tokens { grid-area: tokens; font-weight: 700; }
 }
 @media (max-width: 360px) {
   .brand { font-size: 1rem; }

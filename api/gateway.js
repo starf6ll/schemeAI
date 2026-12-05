@@ -1,5 +1,5 @@
 import { getModels, findModel } from '../lib/catalog.js';
-import { chargeUsage, estimateTokens, extractApiKey, getAccount } from '../lib/auth.js';
+import { chargeUsage, estimateTokens, extractApiKey, getAccount, getUsageHistory } from '../lib/auth.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
 
 const jsonHeaders = {
@@ -88,7 +88,7 @@ function textFromMessages(messages) {
 async function bill(apiKey, body, usage, multiplier, outputText = '') {
   const known = normalizeUsage(usage);
   const total = known?.total_tokens || estimateTokens(`${textFromMessages(body.messages)} ${outputText}`);
-  const result = await chargeUsage(apiKey, total, multiplier);
+  const result = await chargeUsage(apiKey, total, multiplier, body?.model);
   return { ...result, usage: known || { input_tokens: estimateTokens(textFromMessages(body.messages)), output_tokens: estimateTokens(outputText), total_tokens: total }, realTokens: total };
 }
 
@@ -288,6 +288,7 @@ async function handler(req, res) {
       balance: session.account.balance,
       createdAt: session.account.createdAt,
       status: session.account.status,
+      history: await getUsageHistory(session.apiKey),
     });
   }
 

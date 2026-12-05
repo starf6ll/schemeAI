@@ -1,5 +1,5 @@
 import { words } from './content.mjs';
-import { accountView, catalogRows, docsLabel, footerCaption, icon, loginForm, pages } from './views.mjs';
+import { accountView, catalogRows, docsLabel, footerCaption, historySection, icon, loginForm, pages } from './views.mjs';
 
 const root = document.querySelector('#site');
 const doc = document.documentElement;
@@ -139,8 +139,15 @@ async function verifyKey(candidate, { isRefresh = false } = {}) {
     account = value;
     save('sessionStorage', 'freezer-session', key);
     const session = root.querySelector('[data-session]');
-    session.innerHTML = accountView(w(), context(), account, key);
-    if (!isRefresh) appear(session);
+    if (isRefresh && session.querySelector('.account-layout')) {
+      const balance = session.querySelector('.balance-number');
+      if (balance) balance.textContent = new Intl.NumberFormat(lang).format(value.balance);
+      const history = session.querySelector('.history');
+      if (history) history.outerHTML = historySection(w(), context(), value.history);
+    } else {
+      session.innerHTML = accountView(w(), context(), account, key);
+      if (!isRefresh) appear(session);
+    }
     loadCatalog();
     if (isRefresh) root.querySelector('[data-refresh]')?.focus();
   } catch (error) {
@@ -238,7 +245,9 @@ root.addEventListener('click', (event) => {
     const input = button.parentElement.querySelector('input');
     const show = input.type === 'password';
     input.type = show ? 'text' : 'password';
-    button.innerHTML = icon(show ? 'visibility_off' : 'visibility');
+    const glyph = button.querySelector('use');
+    if (glyph) glyph.setAttribute('href', `/symbols.svg#${show ? 'visibility_off' : 'visibility'}`);
+    else button.innerHTML = icon(show ? 'visibility_off' : 'visibility');
     button.setAttribute('aria-label', show ? w().hideKey : w().showKey);
   }
   if (button.hasAttribute('data-refresh')) verifyKey(key, { isRefresh: true });
