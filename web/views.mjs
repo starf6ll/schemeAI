@@ -14,7 +14,7 @@ export function endpointPanel(w, base, mode, intro = true) {
   return `<section class="endpoint-panel" aria-labelledby="address-title" data-ui>
     <div><h2 id="address-title">${w.quick}</h2>${intro ? `<p>${w.quickIntro}</p>` : ''}</div>
     <div class="endpoint-controls" data-endpoint-panel><div class="segments" data-mode="${mode}" role="group" aria-label="${w.protocol}">
-      <button type="button" data-mode-option="openai" aria-pressed="${mode === 'openai'}">OpenAI</button><button type="button" data-mode-option="claude" aria-pressed="${mode === 'claude'}">Claude Code</button>
+      <button type="button" data-ripple data-mode-option="openai" aria-pressed="${mode === 'openai'}">OpenAI</button><button type="button" data-ripple data-mode-option="claude" aria-pressed="${mode === 'claude'}">Claude Code</button>
     </div><div class="endpoint-line"><code data-endpoint aria-live="polite" title="${escape(endpoint)}">${escape(endpoint)}</code>${copyButton(endpoint, w, { compact: true })}</div></div>
   </section>`;
 }
@@ -27,7 +27,7 @@ function home(w, context) {
   return `<section class="hero"><div class="hero-copy"><h1>${w.hero.map((line) => `<span>${line}</span>`).join('')}</h1><p>${w.intro}</p><a class="button primary" data-ripple href="/dashboard">${w.dashboard}${icon('arrow_forward')}</a></div><div class="hero-art" aria-hidden="true"></div></section>
     ${endpointPanel(w, context.base, context.mode)}
     <nav class="shortcuts" aria-label="FreezerAI">${shortcut('models', w.modelTeaser, 'stacks', w)}${shortcut('docs', w.docsTeaser, 'terminal', w)}</nav>
-    <section class="faq" aria-labelledby="faq-title"><h2 id="faq-title">${w.faqTitle}</h2><div class="faq-list">${w.faqs.map(([q, a], index) => `<div class="faq-item"><button class="faq-trigger" type="button" aria-expanded="false" aria-controls="faq-answer-${index}">${q}${icon('expand_more')}</button><div class="faq-answer" id="faq-answer-${index}" aria-hidden="true"><div><p>${a}</p></div></div></div>`).join('')}</div></section>`;
+    <section class="faq" aria-labelledby="faq-title"><h2 id="faq-title">${w.faqTitle}</h2><div class="faq-list">${w.faqs.map(([q, a], index) => `<div class="faq-item"><button class="faq-trigger" type="button" data-ripple aria-expanded="false" aria-controls="faq-answer-${index}">${q}${icon('expand_more')}</button><div class="faq-answer" id="faq-answer-${index}" aria-hidden="true"><div><p>${a}</p></div></div></div>`).join('')}</div></section>`;
 }
 
 function heading(title, text) {
@@ -90,7 +90,7 @@ export function renderPage(page, context) {
   return `<a class="skip-link" href="#main">${w.skip}</a><header class="topbar"><div class="wrap header-grid">
     <a class="brand" href="/" aria-label="FreezerAI">${mark}<span>FreezerAI</span></a>
     <nav class="site-links" aria-label="FreezerAI">${['models', 'docs', 'dashboard'].map((name) => `<a href="${links[name]}" data-nav-page="${name}" aria-label="${w[name]}"${page === name ? ' aria-current="page"' : ''}><span class="nav-label">${w[name]}</span>${name === 'docs' ? `<span class="nav-label-short">${docsLabel(context.lang)}</span>` : ''}</a>`).join('')}</nav>
-    <div class="preferences"><button type="button" class="language" data-language data-locale="${context.lang}" aria-label="${w.language}"><span lang="ru">RU</span><span lang="en">EN</span></button><button type="button" class="icon-button theme-button" data-theme-toggle aria-label="${w.theme}"><span class="theme-glyph" aria-hidden="true">${icon('light_mode')}${icon('dark_mode')}</span></button></div>
+    <div class="preferences"><button type="button" class="language" data-ripple data-language data-locale="${context.lang}" aria-label="${w.language}"><span lang="ru">RU</span><span lang="en">EN</span></button><button type="button" class="icon-button theme-button" data-ripple data-theme-toggle aria-label="${w.theme}"><span class="theme-glyph" aria-hidden="true">${icon('light_mode')}${icon('dark_mode')}</span></button></div>
   </div></header><main class="wrap page-${page}" id="main" tabindex="-1">${pages[page](w, context)}</main>
   <footer class="footer-band"><div class="wrap footer-grid"><a class="brand" href="/">${mark}<span>FreezerAI</span></a><p class="footer-caption" data-footer-caption>${footerCaption(context.lang)}</p><a class="footer-link" href="/privacy" data-footer-privacy${page === 'privacy' ? ' aria-current="page"' : ''}>${w.privacy}</a></div></footer><div class="toast" aria-hidden="true" data-toast></div><div class="visually-hidden" role="status" aria-live="polite" data-announcement></div>`;
 }

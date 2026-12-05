@@ -219,8 +219,8 @@ pre { font-size: .875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .footer-link { justify-self: end; }
 .toast { position: fixed; z-index: 2; inset: auto var(--edge) var(--edge) auto; max-width: calc(100% - var(--edge) * 2); padding: 8px 16px; background: var(--action); color: var(--on-action); border-radius: 12px; font-size: .875rem; opacity: 0; visibility: hidden; transform: translateY(8px); pointer-events: none; transition: opacity var(--fast) var(--ease), transform var(--fast) var(--ease), visibility var(--fast); }
 .toast[data-visible] { opacity: 1; visibility: visible; transform: none; }
-[data-ripple] { position: relative; overflow: hidden; isolation: isolate; }
-.language, .theme-button, .model-id, .segments button { -webkit-tap-highlight-color: transparent; }
+[data-ripple] { position: relative; overflow: hidden; isolation: isolate; -webkit-tap-highlight-color: transparent; }
+.model-id { -webkit-tap-highlight-color: transparent; }
 .ripple-ink { pointer-events: none; position: absolute; border-radius: 50%; background: var(--ripple); opacity: 0; }
 
 @media (max-width: 960px) {
