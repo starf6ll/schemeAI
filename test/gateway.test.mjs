@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import gateway from '../api/gateway.js';
+import gateway, { upstreamUrl } from '../api/gateway.js';
 import { getModels, isListedModel, snapshotModels } from '../lib/catalog.js';
 import { renderPage } from '../web/views.mjs';
 
-async function request(url, method = 'GET', headers = {}) {
+async function request(url, method = 'GET', headers = {}, body) {
   const res = {
     statusCode: 0, headers: {},
     setHeader(name, value) { this.headers[name] = value; },
@@ -13,7 +13,7 @@ async function request(url, method = 'GET', headers = {}) {
     end(body) { this.data = body && JSON.parse(body); },
     json(payload) { this.data = payload; },
   };
-  await gateway({ url, method, headers: { host: 'freezerai.vercel.app', ...headers } }, res);
+  await gateway({ url, method, headers: { host: 'freezerai.vercel.app', ...headers }, body }, res);
   return res;
 }
 
@@ -115,4 +115,54 @@ test('a stale Redis catalog is filtered on public and authenticated routes', asy
     assert.deepEqual(response.data.data.map(({ id }) => id), ['gpt-6.2-sol']);
   }
   assert.equal(catalogReads, 2);
+});
+
+test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t) => {
+  const names = ['ETAGE_API_KEY', 'UPSTREAM_BASE_URL', 'KV_REST_API_URL', 'KV_REST_API_TOKEN'];
+  const vars = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(vars)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.ETAGE_API_KEY = 'test-fixture';
+  process.env.UPSTREAM_BASE_URL = 'https://upstream.example/v1';
+  process.env.KV_REST_API_URL = 'https://redis.example';
+  process.env.KV_REST_API_TOKEN = 'redis-fixture';
+
+  assert.equal(upstreamUrl('/v1/chat/completions'), 'https://upstream.example/v1/chat/completions');
+  assert.equal(upstreamUrl('/v1/responses'), 'https://upstream.example/v1/responses');
+
+  const upstreamCalls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') {
+      const body = JSON.parse(init.body);
+      function answer(command) {
+        if (command[0].toLowerCase() === 'eval') return { result: 999860 };
+        if (command[0].toLowerCase() !== 'get') throw Error(`Unexpected Redis command ${command[0]}`);
+        if (command[1] === 'catalog:models') return { result: JSON.stringify([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }]) };
+        if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
+        if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
+        throw Error(`Unexpected Redis key ${command[1]}`);
+      }
+      const commands = Array.isArray(body[0]) ? body : [body];
+      return Response.json(commands.map(answer));
+    }
+    upstreamCalls.push(url);
+    assert.equal(url, 'https://upstream.example/v1/chat/completions');
+    assert.equal(JSON.parse(init.body).model, 'gpt-6-astra');
+    return Response.json({
+      id: 'chatcmpl-fixture', model: 'gpt-6-astra',
+      choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-astra', messages: [{ role: 'user', content: 'Привет' }] });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.data.choices[0].message.content, 'Привет');
+  assert.deepEqual(upstreamCalls, ['https://upstream.example/v1/chat/completions']);
 });

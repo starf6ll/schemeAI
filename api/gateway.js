@@ -32,6 +32,12 @@ function upstreamBase() {
   return (process.env.UPSTREAM_BASE_URL || 'https://api.etage.one/v1').replace(/\/$/, '');
 }
 
+// The configured base already ends in /v1, so a gateway route must lose its own /v1 prefix.
+export function upstreamUrl(path) {
+  return `${upstreamBase()}${path.replace(/^\/v1(?=\/)/, '')}`;
+}
+
+
 function authError() {
   return { error: { message: 'A valid FreezerAI API key is required.', type: 'authentication_error', code: 'invalid_api_key' } };
 }
@@ -95,7 +101,7 @@ function commonUpstreamHeaders() {
 }
 
 async function fetchUpstream(path, body) {
-  return fetch(`${upstreamBase()}${path}`, {
+  return fetch(upstreamUrl(path), {
     method: 'POST',
     headers: commonUpstreamHeaders(),
     body: JSON.stringify(body),
