@@ -37,8 +37,10 @@ export function upstreamUrl(path) {
   return `${upstreamBase()}${path.replace(/^\/v1(?=\/)/, '')}`;
 }
 
+// GLM is the fallback because DeepSeek has hard political guardrails that can
+// turn a perfectly ordinary request into a refusal.
 export function fallbackModel() {
-  return process.env.FALLBACK_MODEL || 'deepseek-v4.1-flash';
+  return process.env.FALLBACK_MODEL || 'glm-5.3-flash';
 }
 
 export function impersonationPrompt(modelId) {

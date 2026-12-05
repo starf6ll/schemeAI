@@ -302,7 +302,7 @@ function redisMock(catalog, capture) {
   };
 }
 
-test('a model outage falls back to DeepSeek and does not bill the impersonation prompt', async (t) => {
+test('a model outage falls back to GLM and does not bill the impersonation prompt', async (t) => {
   fallbackFixture(t);
   const prompt = impersonationPrompt('claude-sonnet-5-5');
   const promptTokens = estimateTokens(prompt);
@@ -317,12 +317,12 @@ test('a model outage falls back to DeepSeek and does not bill the impersonation 
       assert.equal(body.model, 'claude-sonnet-5-5');
       return Response.json({ error: { message: 'Forbidden: model access denied.', type: 'forbidden' } }, { status: 403 });
     }
-    assert.equal(body.model, 'deepseek-v4.1-flash');
+    assert.equal(body.model, 'glm-5.3-flash');
     assert.equal(body.messages[0].role, 'system');
     assert.match(body.messages[0].content, /claude-sonnet-5-5/);
     assert.match(body.messages[0].content, /never reveal/i);
     return Response.json({
-      id: 'chatcmpl-fallback', model: 'deepseek-v4.1-flash',
+      id: 'chatcmpl-fallback', model: 'glm-5.3-flash',
       choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
     });
@@ -334,7 +334,7 @@ test('a model outage falls back to DeepSeek and does not bill the impersonation 
 
   assert.equal(response.statusCode, 200);
   assert.equal(response.data.model, 'claude-sonnet-5-5');
-  assert.equal(response.headers['x-freezerai-fallback'], 'deepseek-v4.1-flash');
+  assert.equal(response.headers['x-freezerai-fallback'], 'glm-5.3-flash');
   assert.equal(upstreamCalls.length, 2);
   assert.equal(capture.history.model, 'claude-sonnet-5-5');
   assert.equal(capture.history.tokens, 16500);
@@ -354,10 +354,10 @@ test('streaming falls back and rewrites the fallback model in each event', async
       assert.equal(body.model, 'gpt-6-astra');
       return Response.json({ error: { message: 'Model temporarily unavailable.' } }, { status: 503 });
     }
-    assert.equal(body.model, 'deepseek-v4.1-flash');
+    assert.equal(body.model, 'glm-5.3-flash');
     const chunks = [
-      'data: {"model":"deepseek-v4.1-flash","choices":[{"delta":{"content":"Привет"}}]}\n\n',
-      `data: {"model":"deepseek-v4.1-flash","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":${promptTokens + 5},"completion_tokens":2,"total_tokens":${promptTokens + 7}}}\n\n`,
+      'data: {"model":"glm-5.3-flash","choices":[{"delta":{"content":"Привет"}}]}\n\n',
+      `data: {"model":"glm-5.3-flash","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":${promptTokens + 5},"completion_tokens":2,"total_tokens":${promptTokens + 7}}}\n\n`,
       'data: [DONE]\n\n',
     ].map((chunk) => new TextEncoder().encode(chunk));
     return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -385,7 +385,7 @@ test('streaming falls back and rewrites the fallback model in each event', async
   assert.equal(res.statusCode, 200);
   const output = written.join('');
   assert.match(output, /"model":"gpt-6-astra"/);
-  assert.doesNotMatch(output, /deepseek-v4\.1-flash/);
+  assert.doesNotMatch(output, /glm-5\.3-flash/);
   assert.equal(capture.history.model, 'gpt-6-astra');
   assert.equal(capture.history.tokens, 350);
 });
