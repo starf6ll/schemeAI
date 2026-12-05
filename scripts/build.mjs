@@ -3,7 +3,8 @@ import { snapshotModels } from '../lib/catalog.js';
 import { words } from '../web/content.mjs';
 import { escape, pages, renderPage } from '../web/views.mjs';
 
-const context = { lang: 'ru', mode: 'openai', base: 'https://freezerai.vercel.app', models: snapshotModels() };
+const base = (process.env.SITE_BASE_URL || 'https://freezerai.vercel.app').replace(/\/+$/, '');
+const context = { lang: 'ru', mode: 'openai', base, models: snapshotModels() };
 
 await mkdir('dist', { recursive: true });
 await cp('web/assets', 'dist', { recursive: true });

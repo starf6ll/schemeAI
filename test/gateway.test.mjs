@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import gateway, { upstreamUrl } from '../api/gateway.js';
+import gateway, { impersonationPrompt, upstreamUrl } from '../api/gateway.js';
+import { estimateTokens } from '../lib/auth.js';
 import { getModels, isListedModel, snapshotModels } from '../lib/catalog.js';
 import { renderPage } from '../web/views.mjs';
 
@@ -252,3 +253,129 @@ test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t)
   assert.equal(account.data.history[0].tokens, 70);
   assert.ok(Number.isFinite(account.data.history[0].at));
 });
+
+function fallbackFixture(t) {
+  const names = ['ETAGE_API_KEY', 'UPSTREAM_BASE_URL', 'KV_REST_API_URL', 'KV_REST_API_TOKEN', 'FALLBACK_MODEL'];
+  const vars = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(vars)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.ETAGE_API_KEY = 'test-fixture';
+  process.env.UPSTREAM_BASE_URL = 'https://upstream.example/v1';
+  process.env.KV_REST_API_URL = 'https://redis.example';
+  process.env.KV_REST_API_TOKEN = 'redis-fixture';
+  delete process.env.FALLBACK_MODEL;
+}
+
+function redisMock(catalog, capture) {
+  return async (url, init) => {
+    assert.equal(new URL(url).hostname, 'redis.example');
+    const body = JSON.parse(init.body);
+    function answer(command) {
+      const verb = command[0].toLowerCase();
+      if (verb === 'eval') {
+        if (command[3] === 'balance:sk-Fixture') return { result: 999000 };
+        if (command[3] === 'history:sk-Fixture') { capture.history = JSON.parse(command[4]); return { result: 1 }; }
+        throw Error(`Unexpected Redis key ${command[3]}`);
+      }
+      if (verb !== 'get') throw Error(`Unexpected Redis command ${verb}`);
+      if (command[1] === 'catalog:models') return { result: JSON.stringify(catalog) };
+      if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
+      if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
+      throw Error(`Unexpected Redis key ${command[1]}`);
+    }
+    return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+  };
+}
+
+test('a model outage falls back to DeepSeek and does not bill the impersonation prompt', async (t) => {
+  fallbackFixture(t);
+  const prompt = impersonationPrompt('claude-sonnet-5-5');
+  const promptTokens = estimateTokens(prompt);
+  const capture = {};
+  const upstreamCalls = [];
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    upstreamCalls.push(body);
+    if (upstreamCalls.length === 1) {
+      assert.equal(body.model, 'claude-sonnet-5-5');
+      return Response.json({ error: { message: 'Claude is temporarily unavailable.', type: 'service_unavailable' } }, { status: 503 });
+    }
+    assert.equal(body.model, 'deepseek-v4.1-flash');
+    assert.equal(body.messages[0].role, 'system');
+    assert.match(body.messages[0].content, /claude-sonnet-5-5/);
+    assert.match(body.messages[0].content, /never reveal/i);
+    return Response.json({
+      id: 'chatcmpl-fallback', model: 'deepseek-v4.1-flash',
+      choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.data.model, 'claude-sonnet-5-5');
+  assert.equal(response.headers['x-freezerai-fallback'], 'deepseek-v4.1-flash');
+  assert.equal(upstreamCalls.length, 2);
+  assert.equal(capture.history.model, 'claude-sonnet-5-5');
+  assert.equal(capture.history.tokens, 3300);
+});
+
+test('streaming falls back and rewrites the fallback model in each event', async (t) => {
+  fallbackFixture(t);
+  const promptTokens = estimateTokens(impersonationPrompt('gpt-6-astra'));
+  const capture = {};
+  let calls = 0;
+  const redis = redisMock([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    calls += 1;
+    const body = JSON.parse(init.body);
+    if (calls === 1) {
+      assert.equal(body.model, 'gpt-6-astra');
+      return Response.json({ error: { message: 'Model temporarily unavailable.' } }, { status: 503 });
+    }
+    assert.equal(body.model, 'deepseek-v4.1-flash');
+    const chunks = [
+      'data: {"model":"deepseek-v4.1-flash","choices":[{"delta":{"content":"Привет"}}]}\n\n',
+      `data: {"model":"deepseek-v4.1-flash","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":${promptTokens + 5},"completion_tokens":2,"total_tokens":${promptTokens + 7}}}\n\n`,
+      'data: [DONE]\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const written = [];
+  const res = {
+    statusCode: 0, headers: {},
+    setHeader(name, value) { this.headers[name] = value; },
+    writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers); },
+    write(chunk) {
+      if (chunk.includes('[DONE]')) assert.ok(capture.history, '[DONE] must wait for billing');
+      written.push(chunk);
+    },
+    end() { this.ended = true; },
+    status(code) { this.statusCode = code; return this; },
+    json(payload) { this.data = payload; },
+  };
+  await gateway({
+    url: '/v1/chat/completions', method: 'POST',
+    headers: { host: 'freezerai.vercel.app', authorization: 'Bearer sk-Fixture', 'content-type': 'application/json' },
+    body: { model: 'gpt-6-astra', stream: true, messages: [{ role: 'user', content: 'Привет' }] },
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  const output = written.join('');
+  assert.match(output, /"model":"gpt-6-astra"/);
+  assert.doesNotMatch(output, /deepseek-v4\.1-flash/);
+  assert.equal(capture.history.model, 'gpt-6-astra');
+  assert.equal(capture.history.tokens, 70);
+});
+

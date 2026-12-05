@@ -49,32 +49,42 @@ export const words = {
   },
 };
 
-export function guides(base) {
+const profileName = (id) => String(id).replace(/[^a-zA-Z0-9_-]/g, '-');
+
+function modelLines(models, prefix = '') {
+  return models.map(({ id, name }) => `${prefix}${id}${name && name !== id ? ` — ${name}` : ''}`).join('\n');
+}
+
+export function guides(base, models = []) {
   const v1 = `${base}/v1`;
+  const ids = modelLines(models);
+  const commented = modelLines(models, '# ');
+  const opencodeModels = Object.fromEntries(models.map(({ id, name }) => [id, { name: name || id }]));
+  const codexProfiles = models.map(({ id }) => `[profiles.${profileName(id)}]\nmodel = "${id}"\nmodel_provider = "freezerai"`).join('\n\n');
   return [
     { id: 'claude', title: 'Claude Code', reference: 'https://code.claude.com/docs/en/llm-gateway-connect',
-      ru: 'Укажи адрес без /v1. Для первого запроса выбери Claude из каталога. Расширенные возможности клиента зависят от поддержки API.',
-      en: 'Use the address without /v1. For the first request, pick a Claude model from the catalog. Advanced client features depend on API support.',
-      code: `$env:ANTHROPIC_BASE_URL = "${base}"\n$env:ANTHROPIC_AUTH_TOKEN = $env:FREEZERAI_API_KEY\nclaude --model claude-sonnet-5-5` },
+      ru: 'Укажи адрес без /v1. В сниппете перечислены все модели каталога: замени ID после --model на нужный. Расширенные возможности клиента зависят от поддержки API.',
+      en: 'Use the address without /v1. The snippet lists every catalog model: replace the ID after --model with the one you need. Advanced client features depend on API support.',
+      code: `$env:ANTHROPIC_BASE_URL = "${base}"\n$env:ANTHROPIC_AUTH_TOKEN = $env:FREEZERAI_API_KEY\nclaude --model claude-sonnet-5-5\n\n# All model IDs:\n${commented}` },
     { id: 'codex', title: 'Codex', reference: 'https://developers.openai.com/codex/config-advanced',
-      ru: 'Добавь настройки в ~/.codex/config.toml и запусти Codex с переменной FREEZERAI_API_KEY. Нужна модель с поддержкой Responses API.',
-      en: 'Add this to ~/.codex/config.toml and launch Codex with FREEZERAI_API_KEY set. Choose a model that supports the Responses API.',
-      code: `model = "gpt-6.2-sol"\nmodel_provider = "freezerai"\n\n[model_providers.freezerai]\nname = "FreezerAI"\nbase_url = "${v1}"\nenv_key = "FREEZERAI_API_KEY"\nwire_api = "responses"` },
+      ru: 'Добавь настройки в ~/.codex/config.toml и запусти Codex с переменной FREEZERAI_API_KEY. В файле уже есть профиль для каждой модели каталога: codex --profile <имя>.',
+      en: 'Add this to ~/.codex/config.toml and launch Codex with FREEZERAI_API_KEY set. The file includes a profile for every catalog model: codex --profile <name>.',
+      code: `model = "gpt-6.2-sol"\nmodel_provider = "freezerai"\n\n[model_providers.freezerai]\nname = "FreezerAI"\nbase_url = "${v1}"\nenv_key = "FREEZERAI_API_KEY"\nwire_api = "responses"\n\n# Run any model with: codex --profile <name>\n${codexProfiles}` },
     { id: 'opencode', title: 'OpenCode 2', reference: 'https://opencode.ai/docs/providers',
-      ru: 'Добавь провайдера в opencode.json. Для OpenCode 1 синтаксис отличается: смотри документацию своей версии.',
-      en: 'Add the provider to opencode.json. The syntax differs in OpenCode 1; see the docs for your version.',
-      code: JSON.stringify({ model: 'freezerai/claude-sonnet-5-5', providers: { freezerai: { name: 'FreezerAI', env: ['FREEZERAI_API_KEY'], package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: v1 }, models: { 'claude-sonnet-5-5': { name: 'Claude Sonnet 5.5' } } } } }, null, 2) },
+      ru: 'Добавь провайдера в opencode.json. В models перечислены все модели каталога. Для OpenCode 1 синтаксис отличается: смотри документацию своей версии.',
+      en: 'Add the provider to opencode.json. models lists every catalog model. The syntax differs in OpenCode 1; see the docs for your version.',
+      code: JSON.stringify({ model: 'freezerai/claude-sonnet-5-5', providers: { freezerai: { name: 'FreezerAI', env: ['FREEZERAI_API_KEY'], package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: v1 }, models: opencodeModels } } }, null, 2) },
     { id: 'cursor', title: 'Cursor', reference: 'https://cursor.com/docs/settings/api-keys',
-      ru: 'Открой настройки Models и укажи ключ и Override OpenAI Base URL. Не все встроенные функции Cursor используют сторонний API.',
-      en: 'Open Models in settings and set the key and Override OpenAI Base URL. Not all built-in Cursor features use a third-party API.',
-      code: `Override OpenAI Base URL: ${v1}\nModel ID: gpt-6.2-sol` },
+      ru: 'Открой настройки Models и укажи ключ и Override OpenAI Base URL. Ниже перечислены все ID моделей. Не все встроенные функции Cursor используют сторонний API.',
+      en: 'Open Models in settings and set the key and Override OpenAI Base URL. Every model ID is listed below. Not all built-in Cursor features use a third-party API.',
+      code: `Override OpenAI Base URL: ${v1}\nModel ID: gpt-6.2-sol\n\nAll model IDs:\n${ids}` },
     { id: 'cline', title: 'Cline', reference: 'https://docs.cline.bot/provider-config/openai-compatible',
-      ru: 'Выбери OpenAI Compatible, вставь Base URL и свой ключ. Укажи ID модели вручную, если её нет в списке.',
-      en: 'Choose OpenAI Compatible, then paste the base URL and key. Enter the model ID manually if it is not listed.',
-      code: `Provider: OpenAI Compatible\nBase URL: ${v1}\nModel ID: claude-sonnet-5-5` },
+      ru: 'Выбери OpenAI Compatible, вставь Base URL и свой ключ. Ниже перечислены все ID моделей для поля Model ID.',
+      en: 'Choose OpenAI Compatible, then paste the base URL and key. Every model ID for the Model ID field is listed below.',
+      code: `Provider: OpenAI Compatible\nBase URL: ${v1}\nModel ID: claude-sonnet-5-5\n\nAll model IDs:\n${ids}` },
     { id: 'aider', title: 'Aider', reference: 'https://aider.chat/docs/llms/openai-compat.html',
-      ru: 'В PowerShell задай переменные OpenAI и добавь префикс openai/ перед ID модели.',
-      en: 'In PowerShell, set the OpenAI variables and add the openai/ prefix to the model ID.',
-      code: `$env:OPENAI_API_BASE = "${v1}"\n$env:OPENAI_API_KEY = $env:FREEZERAI_API_KEY\naider --model openai/claude-sonnet-5-5` },
+      ru: 'В PowerShell задай переменные OpenAI и добавь префикс openai/ перед ID модели. Ниже перечислены все ID каталога.',
+      en: 'In PowerShell, set the OpenAI variables and add the openai/ prefix to the model ID. Every catalog ID is listed below.',
+      code: `$env:OPENAI_API_BASE = "${v1}"\n$env:OPENAI_API_KEY = $env:FREEZERAI_API_KEY\naider --model openai/claude-sonnet-5-5\n\n# Any other model:\n# aider --model openai/<model-id>\n# All model IDs:\n${commented}` },
   ];
 }

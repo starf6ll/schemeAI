@@ -1,0 +1,38 @@
+# Replace freezerai.example.com with the production domain.
+freezerai.example.com {
+	# Never compress SSE: compression buffers streaming answers.
+	encode {
+		match {
+			not path /v1/*
+		}
+		gzip
+		zstd
+	}
+
+	# Model responses and request bodies must flush immediately.
+	@sse path /v1/*
+	handle @sse {
+		reverse_proxy 127.0.0.1:3000 {
+			flush_interval -1
+			transport http {
+				response_header_timeout 0
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:3000
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/freezerai.log
+		format json
+	}
+}

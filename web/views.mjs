@@ -60,7 +60,7 @@ function catalog(w, context) {
 }
 
 function docs(w, context) {
-  const list = guides(context.base);
+  const list = guides(context.base, context.models);
   const ru = context.lang === 'ru';
   const syntax = { claude: 'PowerShell', codex: 'TOML', opencode: 'JSON', aider: 'PowerShell' };
   return `${heading(w.docs, w.docsText)}<div class="reference">

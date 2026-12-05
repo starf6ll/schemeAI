@@ -1,0 +1,31 @@
+[Unit]
+Description=FreezerAI API gateway and static site
+Documentation=https://github.com/starf6ll/schemeAI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=freezerai
+Group=freezerai
+WorkingDirectory=/opt/freezerai
+EnvironmentFile=/opt/freezerai/.env
+ExecStart=/usr/bin/node /opt/freezerai/server.mjs
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+
+# Keep the service contained; the app only needs its own directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/opt/freezerai/dist
+
+[Install]
+WantedBy=multi-user.target

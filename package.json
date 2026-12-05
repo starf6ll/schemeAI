@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "dev": "npm run build && node scripts/preview.mjs",
-    "lint": "node --check api/gateway.js && node --check lib/catalog.js && node --check web/views.mjs && node --check web/ui.mjs && node --check scripts/build.mjs",
+    "start": "node server.mjs",
+    "lint": "node --check api/gateway.js && node --check lib/catalog.js && node --check lib/auth.js && node --check web/views.mjs && node --check web/ui.mjs && node --check scripts/build.mjs && node --check server.mjs",
     "build": "node scripts/build.mjs",
     "test": "node --test"
   },

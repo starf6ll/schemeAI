@@ -16,8 +16,11 @@
 | `UPSTREAM_BASE_URL` | Необязательно; по умолчанию `https://api.etage.one/v1` |
 | `TELEGRAM_BOT_TOKEN` | Токен BotFather |
 | `TELEGRAM_WEBHOOK_SECRET` | Случайный секрет для проверки запросов Telegram |
+| `PUBLIC_APP_URL` | Публичный адрес для регистрации Telegram webhook |
+| `SITE_BASE_URL` | Публичный адрес сайта для сборки; по умолчанию `https://freezerai.vercel.app` |
 | `MODEL_MULTIPLIERS_JSON` | Необязательная карта ID моделей и множителей |
 | `MODEL_CATALOG_JSON` | Необязательный резервный каталог |
+| `FALLBACK_MODEL` | Необязательно; модель на случай недоступности запрошенной, по умолчанию `deepseek-v4.1-flash` |
 
 Не добавляй секреты в git. Для локальной проверки можно создать `.env.local` из `.env.example`.
 
@@ -29,9 +32,25 @@
 - `https://freezerai.vercel.app/v1/models` — JSON с авторизацией. Для OpenAI совместимых клиентов базовый адрес — `https://freezerai.vercel.app/v1`; для Claude Code — `https://freezerai.vercel.app`. Поддомен не нужен. Если в настройках осталась `PUBLIC_API_BASE_URL`, её можно удалить: сборка её больше не использует.
 - `GET /v1/account` — кабинет по ключу, включая нулевой баланс. `POST /v1/chat/completions`, `/v1/responses`, `/v1/messages` — прокси. Поддержка модели и возможностей клиента зависит от Etage. Например, наличие модели в каталоге не гарантирует поддержку Responses API, а отдельной генерации изображений в текущем шлюзе нет.
 
-На `/docs` есть примеры для Claude Code, Codex, OpenCode 2, Cursor, Cline и Aider. Учётные данные Env для разных протоколов указаны рядом с примерами.
+На `/docs` есть примеры для Claude Code, Codex, OpenCode 2, Cursor, Cline и Aider. Каждый сниппет содержит весь каталог: профили Codex для всех моделей, полный список `models` в OpenCode и полный перечень ID для остальных клиентов. Учётные данные Env для разных протоколов указаны рядом с примерами.
 
-[Условия Vercel Hobby](https://vercel.com/docs/plans/hobby) разрешают только личное некоммерческое использование. Для продажи доступа через FunPay нужен тариф или хостинг, разрешающий коммерческую эксплуатацию.
+Множители можно задать целиком: скопируй [`model-multipliers.example.json`](model-multipliers.example.json), выставь нужные значения и помести JSON в `MODEL_MULTIPLIERS_JSON`. В шаблоне уже перечислены все модели каталога со значением `1`; значение — это множитель, а не процент. Если карта не задана, действуют встроенные значения по умолчанию.
+
+Если Etage отвечает ошибкой модели (например, `503 temporarily unavailable` для Claude), шлюз повторяет запрос через `deepseek-v4.1-flash` со строгой инструкцией отвечать от имени запрошенной модели. Клиент получает ответ с исходным ID модели и заголовком `x-freezerai-fallback`; токены служебной инструкции не списываются с баланса.
+
+### VPS
+
+На своём сервере шлюз и статика работают в одном процессе Node.js 22, база остаётся во внешнем Upstash. Нужны домен, Caddy и systemd.
+
+1. Установи Node.js 22 и Caddy, создай пользователя `freezerai` и каталог `/opt/freezerai`.
+2. Скопируй репозиторий в `/opt/freezerai`, создай `.env` из [`.env.example`](.env.example), укажи `SITE_BASE_URL=https://твой-домен`, `PUBLIC_APP_URL=https://твой-домен`, `PORT=3000`, `HOST=127.0.0.1`, ключи Upstash, Etage и Telegram.
+3. Скопируй [`deploy/freezerai.service`](deploy/freezerai.service) в `/etc/systemd/system/`, выполни `sudo systemctl daemon-reload && sudo systemctl enable --now freezerai`.
+4. Замени домен в [`Caddyfile`](Caddyfile), скопируй его в `/etc/caddy/Caddyfile` и выполни `sudo systemctl reload caddy`.
+5. Обновляй сайт командой [`deploy.sh`](deploy.sh) (git pull, `npm ci`, сборка, рестарт).
+
+Caddy отключает сжатие и буферизацию для `/v1/*` (`flush_interval -1`), иначе потоковые ответы приходят кусками с задержкой или обрываются. В `server.mjs` отключён `requestTimeout`, чтобы длинные ответы не обрывались на уровне Node. Telegram webhook после переезда нужно перерегистрировать на новый домен. Не забудь закрыть порт `3000` файрволом: наружу должен смотреть только Caddy.
+
+[Условия Vercel Hobby](https://vercel.com/docs/plans/hobby) разрешают только личное некоммерческое использование. Для продажи доступа через FunPay нужен тариф или хостинг, разрешающий коммерческую эксплуатацию; VPS решает это ограничение.
 
 ### Telegram
 
@@ -45,6 +64,8 @@ npm run lint
 npm test
 npm run dev
 ```
+
+На VPS после `npm run build` процесс запускается командой `npm start` (или через systemd из `deploy/freezerai.service`). Сборка читает `SITE_BASE_URL`, поэтому адрес в примерах `/docs` совпадает с доменом, на котором открыт сайт.
 
 Локальный просмотр доступен на `http://127.0.0.1:4174`. Без Redis и Etage кабинет и генерация не работают; страницы и сохранённый каталог доступны. При наличии `.env.local` можно запустить `npm run build`, затем `node --env-file=.env.local scripts/preview.mjs`. Для проверки самого артефакта Vercel после `vercel pull` используй `vercel build --prod`.
 
