@@ -2,10 +2,11 @@ import { guides, links, words } from './content.mjs';
 
 export const escape = (text) => String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 export const icon = (id) => `<svg class="symbol" aria-hidden="true"><use href="/symbols.svg#${id}"/></svg>`;
+const copyGlyph = `<span class="copy-glyph" aria-hidden="true">${icon('content_copy')}${icon('check')}</span>`;
 const mark = `<svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><path d="M24 4c1.2 0 2.2.6 2.9 1.6l7.8 11.6c1 1.5-.1 3.5-1.9 3.5H15.2c-1.8 0-2.9-2-1.9-3.5l7.8-11.6C21.8 4.6 22.8 4 24 4Z"/><path d="M24 18c1.7 0 3.2.8 4.1 2.2l12.1 18.1c1.2 1.8-.1 4.2-2.3 4.2H10.1c-2.2 0-3.5-2.4-2.3-4.2l12.1-18.1C20.8 18.8 22.3 18 24 18Z"/></svg>`;
 
 export function copyButton(value, w, { compact = false } = {}) {
-  return `<button type="button" class="${compact ? 'icon-button filled-icon' : 'button quiet'}" data-ripple data-copy="${escape(value)}" aria-label="${w.copy}" title="${w.copy}">${icon('content_copy')}${compact ? '' : `<span>${w.copy}</span>`}</button>`;
+  return `<button type="button" class="${compact ? 'icon-button filled-icon' : 'button quiet'}" data-ripple data-copy="${escape(value)}" aria-label="${w.copy}" title="${w.copy}">${copyGlyph}${compact ? '' : `<span>${w.copy}</span>`}</button>`;
 }
 
 export function endpointPanel(w, base, mode, intro = true) {
@@ -23,10 +24,10 @@ function shortcut(page, text, glyph, w) {
 }
 
 function home(w, context) {
-  return `<section class="hero"><div class="hero-copy"><h1>${w.hero.map((line) => `<span>${line}</span>`).join('')}</h1><p>${w.intro}</p><a class="button primary" data-ripple href="/dashboard">${w.dashboard}${icon('arrow_forward')}</a></div><div class="hero-art" aria-hidden="true"><img src="/winter.svg" width="720" height="480" alt="" fetchpriority="high"></div></section>
+  return `<section class="hero"><div class="hero-copy"><h1>${w.hero.map((line) => `<span>${line}</span>`).join('')}</h1><p>${w.intro}</p><a class="button primary" data-ripple href="/dashboard">${w.dashboard}${icon('arrow_forward')}</a></div><div class="hero-art" aria-hidden="true"></div></section>
     ${endpointPanel(w, context.base, context.mode)}
     <nav class="shortcuts" aria-label="FreezerAI">${shortcut('models', w.modelTeaser, 'stacks', w)}${shortcut('docs', w.docsTeaser, 'terminal', w)}</nav>
-    <section class="faq" aria-labelledby="faq-title"><h2 id="faq-title">${w.faqTitle}</h2><div class="faq-list">${w.faqs.map(([q, a]) => `<details name="faq"><summary>${q}${icon('expand_more')}</summary><p>${a}</p></details>`).join('')}</div></section>`;
+    <section class="faq" aria-labelledby="faq-title"><h2 id="faq-title">${w.faqTitle}</h2><div class="faq-list">${w.faqs.map(([q, a], index) => `<div class="faq-item"><button class="faq-trigger" type="button" aria-expanded="false" aria-controls="faq-answer-${index}">${q}${icon('expand_more')}</button><div class="faq-answer" id="faq-answer-${index}" aria-hidden="true"><div><p>${a}</p></div></div></div>`).join('')}</div></section>`;
 }
 
 function heading(title, text) {
@@ -35,7 +36,7 @@ function heading(title, text) {
 
 export function catalogRows(w, models) {
   return models.length ? models.map(({ id, name, multiplier }) => `<div class="model-row" role="row">
-    <div class="model-identity" role="cell"><strong>${escape(name || id)}</strong><button type="button" class="model-id" data-copy="${escape(id)}" title="${w.copy}: ${escape(id)}"><span>${escape(id)}</span>${icon('content_copy')}</button></div>
+    <div class="model-identity" role="cell"><strong>${escape(name || id)}</strong><button type="button" class="model-id" data-copy="${escape(id)}" title="${w.copy}: ${escape(id)}"><span>${escape(id)}</span>${copyGlyph}</button></div>
     <div class="model-rate" role="cell"><span class="visually-hidden">${w.rate}: </span>×${escape(multiplier)}</div>
   </div>`).join('') : `<p class="empty">${w.catalogEmpty}</p>`;
 }

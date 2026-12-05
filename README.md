@@ -14,18 +14,17 @@
 | `UPSTASH_REDIS_REST_TOKEN` | REST токен Upstash |
 | `ETAGE_API_KEY` | Действующий серверный ключ Etage |
 | `UPSTREAM_BASE_URL` | Необязательно; по умолчанию `https://api.etage.one/v1` |
-| `PUBLIC_API_BASE_URL` | Публичный HTTPS адрес API без `/v1`. Попадает в HTML на этапе сборки |
 | `TELEGRAM_BOT_TOKEN` | Токен BotFather |
 | `TELEGRAM_WEBHOOK_SECRET` | Случайный секрет для проверки запросов Telegram |
 | `MODEL_MULTIPLIERS_JSON` | Необязательная карта ID моделей и множителей |
 | `MODEL_CATALOG_JSON` | Необязательный резервный каталог |
 
-Не добавляй секреты в `PUBLIC_API_BASE_URL` или в git. Для локальной проверки можно создать `.env.local` из `.env.example`.
+Не добавляй секреты в git. Для локальной проверки можно создать `.env.local` из `.env.example`.
 
 ### Адреса и маршруты
 
 - `https://freezerai.vercel.app/models` — страница каталога. Она получает только публичные сведения о моделях через `/site-data/models`, без upstream ключа в браузере.
-- `https://api.freezerai.vercel.app/models` и `/v1/models` — JSON с авторизацией. Правило различает хосты, но не регистрирует домен и не выдаёт TLS сертификат. Проверь в Vercel → **Settings → Domains**, что оба имени действительно привязаны к проекту и HTTPS работает. Если вложенное имя под `vercel.app` недоступно, нужен отдельно назначенный алиас `freezerai-api.vercel.app` либо собственный поддомен `api.<домен>`. Установи подтверждённый адрес в `PUBLIC_API_BASE_URL`, затем пересобери сайт.
+- `https://freezerai.vercel.app/v1/models` — JSON с авторизацией. Для OpenAI совместимых клиентов базовый адрес — `https://freezerai.vercel.app/v1`; для Claude Code — `https://freezerai.vercel.app`. Поддомен не нужен. Если в настройках осталась `PUBLIC_API_BASE_URL`, её можно удалить: сборка её больше не использует.
 - `GET /v1/account` — кабинет по ключу, включая нулевой баланс. `POST /v1/chat/completions`, `/v1/responses`, `/v1/messages` — прокси. Поддержка модели и возможностей клиента зависит от Etage. Например, наличие модели в каталоге не гарантирует поддержку Responses API, а отдельной генерации изображений в текущем шлюзе нет.
 
 На `/docs` есть примеры для Claude Code, Codex, OpenCode 2, Cursor, Cline и Aider. Учётные данные Env для разных протоколов указаны рядом с примерами.

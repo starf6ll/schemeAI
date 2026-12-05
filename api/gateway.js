@@ -17,7 +17,6 @@ function pathnameFrom(req) {
   const path = url.pathname.replace(/\/+$/, '') || '/';
   if (path === '/api/gateway') return url.searchParams.get('route')?.replace(/\/+$/, '') || '/';
   if (path === '/api/telegram/webhook') return '/telegram/webhook';
-  if (path === '/models') return '/v1/models';
   return path;
 }
 
@@ -268,7 +267,7 @@ async function handler(req, res) {
     });
   }
 
-  if (path === '/models' || path === '/v1/models') {
+  if (path === '/v1/models') {
     const session = await accountFor(req, res);
     if (!session) return;
     const models = await getModels();

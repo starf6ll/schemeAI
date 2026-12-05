@@ -3,9 +3,7 @@ import { snapshotModels } from '../lib/catalog.js';
 import { words } from '../web/content.mjs';
 import { escape, pages, renderPage } from '../web/views.mjs';
 
-const configured = new URL(process.env.PUBLIC_API_BASE_URL || 'https://api.freezerai.vercel.app');
-if (configured.protocol !== 'https:' || configured.username || configured.password) throw Error('PUBLIC_API_BASE_URL must be a public HTTPS origin');
-const context = { lang: 'ru', mode: 'openai', base: configured.origin, models: snapshotModels() };
+const context = { lang: 'ru', mode: 'openai', base: 'https://freezerai.vercel.app', models: snapshotModels() };
 
 await mkdir('dist', { recursive: true });
 await cp('web/assets', 'dist', { recursive: true });
@@ -15,8 +13,7 @@ await writeFile('dist/catalog-snapshot.mjs', `export default ${JSON.stringify(co
 
 for (const page of Object.keys(pages)) {
   const title = page === 'home' ? 'FreezerAI — модели для твоего кода' : `${words.ru[page] || words.ru.notFound} | FreezerAI`;
-  // A file named models.html would win Vercel's filesystem match before the host rewrite.
-  const filename = page === 'home' ? 'index' : page === 'models' ? 'catalog' : page;
+  const filename = page === 'home' ? 'index' : page;
   const noindex = ['dashboard', '404'].includes(page) ? '<meta name="robots" content="noindex">' : '';
   await writeFile(`dist/${filename}.html`, `<!doctype html>
 <html lang="ru" data-theme="dark" data-page="${page}" data-api-base="${escape(context.base)}">

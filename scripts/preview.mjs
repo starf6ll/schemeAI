@@ -9,9 +9,8 @@ const root = resolve('dist');
 createServer(async (req, res) => {
   const { pathname } = new URL(req.url, 'http://localhost');
   const path = pathname.replace(/\/+$/, '') || '/';
-  const apiHost = /^(api\.|freezerai-api\.vercel\.app)/.test(req.headers.host || '');
   if (path === '/guide' || path === '/account') { res.writeHead(308, { location: path === '/guide' ? '/docs' : '/dashboard' }).end(); return; }
-  if (path.startsWith('/v1/') || path.startsWith('/site-data/') || path.startsWith('/api/') || path === '/health' || (apiHost && path === '/models')) {
+  if (path.startsWith('/v1/') || path.startsWith('/site-data/') || path.startsWith('/api/') || path === '/health') {
     res.status = (status) => { res.statusCode = status; return res; };
     res.json = (value) => res.writeHead(res.statusCode, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     try {
@@ -25,7 +24,7 @@ createServer(async (req, res) => {
     return;
   }
   try {
-    const file = resolve(root, `.${path === '/' ? '/index.html' : path === '/models' ? '/catalog.html' : extname(path) ? path : `${path}.html`}`);
+    const file = resolve(root, `.${path === '/' ? '/index.html' : extname(path) ? path : `${path}.html`}`);
     if (!file.startsWith(`${root}${sep}`) || !Object.hasOwn(mime, extname(file))) throw Error('Not found');
     const body = await readFile(file);
     res.writeHead(200, { 'content-type': mime[extname(file)] }).end(body);

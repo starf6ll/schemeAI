@@ -24,6 +24,7 @@ let query = '';
 let account;
 let authRequest;
 let feedbackTimer;
+const copyTimers = new WeakMap();
 let selectedDocs = page === 'docs' ? location.hash : '';
 const w = () => words[lang];
 const context = () => ({ lang, mode, base, models });
@@ -86,10 +87,10 @@ function render() {
   }
   const main = root.querySelector('main');
   const keyDraft = main.querySelector('#access-key')?.value;
-  const openFaq = [...main.querySelectorAll('details')].findIndex((item) => item.open);
+  const openFaq = main.querySelector('.faq-trigger[aria-expanded="true"]')?.getAttribute('aria-controls');
   main.innerHTML = pages[page](titles, context());
   if (keyDraft) main.querySelector('#access-key').value = keyDraft;
-  if (openFaq >= 0) main.querySelectorAll('details')[openFaq].open = true;
+  if (openFaq) setFaq(main.querySelector(`[aria-controls="${openFaq}"]`), true);
   updateModels();
   if (page === 'dashboard' && account) root.querySelector('[data-session]').innerHTML = accountView(w(), context(), account, key);
   updateDocLocation();
@@ -169,8 +170,16 @@ function feedback(message) {
 async function copyText(button) {
   try {
     await navigator.clipboard.writeText(button.dataset.copy);
+    clearTimeout(copyTimers.get(button));
+    button.dataset.copied = '';
+    copyTimers.set(button, setTimeout(() => { delete button.dataset.copied; }, 1600));
     feedback(w().copied);
   } catch { feedback(w().copyFailed); }
+}
+
+function setFaq(button, expanded) {
+  button.setAttribute('aria-expanded', String(expanded));
+  button.nextElementSibling.setAttribute('aria-hidden', String(!expanded));
 }
 
 function ripple(button, event) {
@@ -205,6 +214,11 @@ root.addEventListener('click', (event) => {
     updateDocLocation();
   }
   if (!button) return;
+  if (button.matches('.faq-trigger')) {
+    const expanded = button.getAttribute('aria-expanded') === 'true';
+    for (const other of root.querySelectorAll('.faq-trigger[aria-expanded="true"]')) if (other !== button) setFaq(other, false);
+    setFaq(button, !expanded);
+  }
   if (button.hasAttribute('data-copy')) copyText(button);
   if (button.hasAttribute('data-theme-toggle')) {
     doc.dataset.theme = doc.dataset.theme === 'light' ? 'dark' : 'light';

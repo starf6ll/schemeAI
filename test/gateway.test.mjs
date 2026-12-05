@@ -17,12 +17,13 @@ async function request(url, method = 'GET', headers = {}) {
   return res;
 }
 
-test('model discovery stays authenticated on both routes and after rewrite', async () => {
-  for (const url of ['/models/', '/v1/models', '/v1/models/', '/api/gateway?route=/v1/models']) {
+test('model discovery is authenticated at /v1/models, while /models is not an API route', async () => {
+  for (const url of ['/v1/models', '/v1/models/', '/api/gateway?route=/v1/models']) {
     const res = await request(url);
     assert.equal(res.statusCode, 401, url);
     assert.equal(res.data.error.code, 'invalid_api_key');
   }
+  assert.equal((await request('/models')).statusCode, 404);
 });
 
 test('health and unknown routes respond as JSON', async () => {
@@ -108,10 +109,10 @@ test('a stale Redis catalog is filtered on public and authenticated routes', asy
     }
     return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
   });
-  for (const path of ['/site-data/models', '/v1/models', '/models']) {
+  for (const path of ['/site-data/models', '/v1/models']) {
     const response = await request(path, 'GET', { authorization: 'Bearer sk-Fixture' });
     assert.equal(response.statusCode, 200);
     assert.deepEqual(response.data.data.map(({ id }) => id), ['gpt-6.2-sol']);
   }
-  assert.equal(catalogReads, 3);
+  assert.equal(catalogReads, 2);
 });
