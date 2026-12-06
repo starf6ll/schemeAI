@@ -14,9 +14,36 @@ function load(store, key) {
   try { return window[store].getItem(key) || memory.get(key); } catch { return memory.get(key); }
 }
 
+// The linked account has to survive a closed tab, so the key lives in
+// localStorage. Old builds used sessionStorage (lost on close) and an even older
+// one used freezer-api-key; both are migrated on the next visit.
+const sessionKey = 'freezer-session';
+const legacySessionKey = 'freezer-api-key';
+
+function saveSession(value) {
+  save('sessionStorage', sessionKey, '');
+  save('localStorage', legacySessionKey, '');
+  save('localStorage', sessionKey, value);
+}
+
+function loadSession() {
+  const candidates = [
+    ['localStorage', sessionKey],
+    ['sessionStorage', sessionKey],
+    ['localStorage', legacySessionKey],
+  ];
+  for (const [store, name] of candidates) {
+    const value = load(store, name);
+    if (!value) continue;
+    saveSession(value);
+    return value;
+  }
+  return '';
+}
+
 let lang = load('localStorage', 'freezer-locale') === 'en' ? 'en' : 'ru';
 let mode = load('localStorage', 'freezer-format') === 'claude' ? 'claude' : 'openai';
-let key = load('sessionStorage', 'freezer-session') || '';
+let key = loadSession();
 let models = [];
 let catalogSynced = false;
 let requestedCatalog = false;
@@ -30,9 +57,6 @@ const w = () => words[lang];
 const context = () => ({ lang, mode, base, models });
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const motionCurve = 'cubic-bezier(.22, 1, .36, 1)';
-
-// Old versions persisted the secret across browser sessions. Remove that copy.
-save('localStorage', 'freezer-api-key', '');
 
 function updateModels() {
   if (page !== 'models') return;
@@ -137,7 +161,7 @@ async function verifyKey(candidate, { isRefresh = false } = {}) {
     if (controller.signal.aborted) return;
     key = candidate;
     account = value;
-    save('sessionStorage', 'freezer-session', key);
+    saveSession(key);
     const session = root.querySelector('[data-session]');
     if (isRefresh && session.querySelector('.account-layout')) {
       const balance = session.querySelector('.balance-number');
@@ -155,7 +179,7 @@ async function verifyKey(candidate, { isRefresh = false } = {}) {
     if (error.message === 'invalid' && key) {
       key = '';
       account = undefined;
-      save('sessionStorage', 'freezer-session', '');
+      saveSession('');
       root.querySelector('[data-session]').innerHTML = loginForm(w());
     }
     status(error.message === 'invalid' ? w().invalid : w().unavailable);
@@ -255,7 +279,7 @@ root.addEventListener('click', (event) => {
     authRequest?.abort();
     key = '';
     account = undefined;
-    save('sessionStorage', 'freezer-session', '');
+    saveSession('');
     render();
     root.querySelector('#access-key')?.focus();
   }

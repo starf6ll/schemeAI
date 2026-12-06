@@ -21,7 +21,7 @@ export const words = {
     invalid: 'Ключ не найден. Проверь его и попробуй снова.', unavailable: 'Не удалось связаться с сервисом. Попробуй ещё раз.', loading: 'Проверяем ключ…',
     balance: 'Доступный баланс', created: 'Ключ создан', refresh: 'Обновить',
     history: 'История запросов', historyDate: 'Дата и время', historyModel: 'Модель', historyTokens: 'Токены', historyEmpty: 'Запросов пока нет.',
-    privacyText: 'Тема и язык сохраняются в браузере. Вход действует в текущей вкладке; выход удаляет сохранённый в ней ключ. Не публикуй ключ и не передавай его посторонним.',
+    privacyText: 'Тема, язык и привязанный кабинет сохраняются в этом браузере, поэтому ключ не нужно вводить при каждом визите. Выход удаляет сохранённый ключ. Не публикуй ключ и не передавай его посторонним.',
     notFound: 'Страница не найдена', notFoundText: 'Проверь адрес или вернись на главную.', backHome: 'На главную',
   },
   en: {
@@ -44,7 +44,7 @@ export const words = {
     invalid: 'Key not found. Check it and try again.', unavailable: 'Could not reach the service. Try again.', loading: 'Checking your key…',
     balance: 'Available balance', created: 'Key created', refresh: 'Refresh',
     history: 'Request history', historyDate: 'Date and time', historyModel: 'Model', historyTokens: 'Tokens', historyEmpty: 'No requests yet.',
-    privacyText: 'Your browser saves your theme and language. Sign-in lasts for this tab; signing out removes the key saved in it. Keep your key private.',
+    privacyText: 'Your browser saves your theme, language, and linked account, so the key is not requested on every visit. Signing out removes the saved key. Keep your key private.',
     notFound: 'Page not found', notFoundText: 'Check the address or go back home.', backHome: 'Back to home',
   },
 };
