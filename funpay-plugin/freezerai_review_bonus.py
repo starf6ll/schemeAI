@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from cardinal import Cardinal
 
 NAME = "FreezerAI Review Bonus"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 DESCRIPTION = (
     "Начисляет 10% от начального баланса ключей за отзыв 5 звёзд. "
     "Бонус делится поровну между всеми ключами заказа. Ядро Cardinal не изменяется."
@@ -56,6 +56,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "requestTimeout": 20,
     "dryRun": False,
     "notifyTelegram": True,
+    "notifyBuyer": True,
+    "buyerMessage": "🎁 Бонус за хороший отзыв начислен!",
     "minBonusTokens": 1,
 }
 
@@ -156,6 +158,10 @@ def _load_config() -> None:
         _config["minBonusTokens"] = 1
     _config["dryRun"] = bool(_config.get("dryRun", False))
     _config["notifyTelegram"] = bool(_config.get("notifyTelegram", True))
+    _config["notifyBuyer"] = bool(_config.get("notifyBuyer", True))
+    _config["buyerMessage"] = str(
+        _config.get("buyerMessage") or DEFAULT_CONFIG["buyerMessage"]
+    ).strip() or DEFAULT_CONFIG["buyerMessage"]
     _config["enabled"] = bool(_config.get("enabled", True))
 
     if not os.path.exists(CONFIG_PATH):
@@ -370,6 +376,8 @@ def _new_record(order: Any, keys: list[str], source: str) -> dict[str, Any]:
     return {
         "orderId": str(getattr(order, "id", "")),
         "buyer": str(getattr(order, "buyer_username", "") or ""),
+        "chatId": getattr(order, "chat_id", None),
+        "interlocutorId": getattr(order, "buyer_id", None),
         "title": _order_title(order),
         "amount": int(getattr(order, "amount", 1) or 1),
         "keys": entries,
@@ -637,6 +645,37 @@ def _notify(c: Cardinal, text: str) -> None:
         logger.debug("%s Не удалось отправить уведомление в Telegram.", LOGGER_PREFIX, exc_info=True)
 
 
+def _notify_buyer(c: Cardinal, record: dict[str, Any], order_id: str) -> bool:
+    """Tell the buyer in the FunPay chat that the bonus was credited.
+
+    Called only after a successful credit, so a chat without keys (a different
+    product) never receives a bonus message. Failures stay in the log.
+    """
+    if not _config.get("notifyBuyer", True) or _config.get("dryRun"):
+        return False
+    if record.get("buyerNotified"):
+        return False
+    chat_id = record.get("chatId")
+    if not chat_id:
+        logger.warning("%s Заказ #%s: бонус начислен, но chatId не сохранён — сообщение покупателю не отправлено.",
+                       LOGGER_PREFIX, order_id)
+        return False
+    text = str(_config.get("buyerMessage") or DEFAULT_CONFIG["buyerMessage"])
+    try:
+        c.send_message(chat_id, text, watermark=False)
+    except Exception:
+        logger.warning("%s Заказ #%s: бонус начислен, но сообщение покупателю не отправлено.",
+                       LOGGER_PREFIX, order_id)
+        logger.debug("TRACEBACK", exc_info=True)
+        return False
+    with _lock:
+        record["buyerNotified"] = True
+        record["buyerNotifiedAt"] = int(time.time())
+        _save_data()
+    logger.info("%s Заказ #%s: сообщение покупателю отправлено.", LOGGER_PREFIX, order_id)
+    return True
+
+
 def _reply(c: Cardinal, chat_id: Any, text: str) -> None:
     logger.info("%s %s", LOGGER_PREFIX, text)
     if chat_id is None or not getattr(c, "telegram", None):
@@ -728,6 +767,11 @@ def _credit_record(c: Cardinal, record: dict[str, Any], order_id: str, review: A
             f"Начислено {total_credited:,} токенов на {count} ключ(ей).".replace(",", " ")
         )
         threading.Thread(target=_notify, args=(c, message), daemon=True).start()
+
+    if total_credited > 0:
+        # Never mention a bonus in a chat where no keys were found: that is a
+        # different product and its buyer must not receive API-related messages.
+        _notify_buyer(c, record, order_id)
     return total_credited
 
 

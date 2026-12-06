@@ -6,5 +6,7 @@
   "requestTimeout": 20,
   "dryRun": false,
   "notifyTelegram": true,
+  "notifyBuyer": true,
+  "buyerMessage": "🎁 Бонус за хороший отзыв начислен!",
   "minBonusTokens": 1
 }

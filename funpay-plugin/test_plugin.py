@@ -76,15 +76,20 @@ class FakeCardinal:
     def __init__(self, order):
         self.order = order
         self.telegram = None
+        self.messages = []
 
     def get_order_from_object(self, obj):
         return self.order
+
+    def send_message(self, chat_id, text, **kwargs):
+        self.messages.append((chat_id, text))
 
 
 def record_with_keys(keys, initial_balance=1_000_000):
     return {
         "orderId": "123",
         "buyer": "buyer",
+        "chatId": "users-1-2",
         "title": "1 000 000 токенов",
         "amount": 1,
         "keys": [
@@ -326,6 +331,47 @@ class BonusTests(unittest.TestCase):
         plugin._process_review_locked(FakeCardinal(FakeOrder()), object())
 
         self.assertEqual(self.credits, [(keys[0], 100_000, "123")])
+
+    def test_buyer_gets_one_bonus_message(self):
+        keys = ["sk-" + "A" * 32, "sk-" + "B" * 32]
+        plugin._data = {"orders": {"123": record_with_keys(keys)}}
+        self.install_credit()
+        cardinal = FakeCardinal(FakeOrder())
+
+        plugin._process_review_locked(cardinal, object())
+        plugin._process_review_locked(cardinal, object())
+
+        self.assertEqual(
+            cardinal.messages,
+            [("users-1-2", "🎁 Бонус за хороший отзыв начислен!")],
+        )
+        self.assertTrue(plugin._data["orders"]["123"]["buyerNotified"])
+
+    def test_no_buyer_message_when_keys_missing(self):
+        plugin._data = {"orders": {}}
+        self.install_credit()
+        old_recover = plugin._recover_record
+        plugin._recover_record = lambda cardinal, order: None
+        cardinal = FakeCardinal(FakeOrder())
+        try:
+            plugin._process_review_locked(cardinal, object())
+        finally:
+            plugin._recover_record = old_recover
+
+        self.assertEqual(self.credits, [])
+        self.assertEqual(cardinal.messages, [])
+
+    def test_buyer_message_can_be_disabled(self):
+        keys = ["sk-" + "A" * 32]
+        plugin._data = {"orders": {"123": record_with_keys(keys)}}
+        plugin._config["notifyBuyer"] = False
+        self.install_credit()
+        cardinal = FakeCardinal(FakeOrder())
+
+        plugin._process_review_locked(cardinal, object())
+
+        self.assertEqual(self.credits, [(keys[0], 100_000, "123")])
+        self.assertEqual(cardinal.messages, [])
 
     def test_four_stars_is_ignored(self):
         keys = ["sk-" + "A" * 32]
