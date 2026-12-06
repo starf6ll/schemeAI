@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { getModels, findModel } from '../lib/catalog.js';
-import { chargeUsage, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory } from '../lib/auth.js';
+import { chargeUsage, createApiKeys, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory } from '../lib/auth.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
 
 const jsonHeaders = {
@@ -19,6 +19,7 @@ function pathnameFrom(req) {
   if (path === '/api/gateway') return url.searchParams.get('route')?.replace(/\/+$/, '') || '/';
   if (path === '/api/telegram/webhook') return '/telegram/webhook';
   if (path === '/api/admin/credit') return '/admin/credit';
+  if (path === '/api/admin/keys') return '/admin/keys';
   return path;
 }
 
@@ -775,6 +776,39 @@ async function handler(req, res) {
         status: account.status,
         reason: typeof body.reason === 'string' ? body.reason : null,
         orderId: typeof body.orderId === 'string' ? body.orderId : null,
+      });
+    } catch (error) {
+      return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
+    }
+  }
+
+  if (path === '/admin/keys') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST.' } }, { allow: 'POST' });
+    const authorization = String(req.headers.authorization || '');
+    const provided = headerValue(req.headers['x-admin-secret']) || authorization.match(/^Bearer\s+(.+)$/i)?.[1];
+    if (!adminSecretMatches(provided)) {
+      return sendJson(res, 403, { error: { message: 'Admin key creation is forbidden.', type: 'permission_error' } });
+    }
+    try {
+      const body = await readJsonBody(req);
+      const millions = Math.floor(Number(body.millions));
+      const count = Math.floor(Number(body.count));
+      if (!Number.isSafeInteger(millions) || millions < 1 || millions > 1000) {
+        return sendJson(res, 400, { error: { message: 'millions must be an integer from 1 to 1000.', type: 'invalid_request_error' } });
+      }
+      if (!Number.isSafeInteger(count) || count < 1 || count > 500) {
+        return sendJson(res, 400, { error: { message: 'count must be an integer from 1 to 500.', type: 'invalid_request_error' } });
+      }
+      const keys = [];
+      for (let remaining = count; remaining > 0; remaining -= 100) {
+        keys.push(...await createApiKeys({ millions, count: Math.min(100, remaining) }));
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        created: keys.length,
+        millions,
+        tokenBalance: millions * 1_000_000,
+        keys,
       });
     } catch (error) {
       return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });

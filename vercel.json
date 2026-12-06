@@ -29,6 +29,7 @@
     { "source": "/site-data/models", "destination": "/api/gateway?route=/site-data/models" },
     { "source": "/health", "destination": "/api/gateway?route=/health" },
     { "source": "/api/admin/credit", "destination": "/api/gateway?route=/admin/credit" },
+    { "source": "/api/admin/keys", "destination": "/api/gateway?route=/admin/keys" },
     { "source": "/api/telegram/webhook", "destination": "/api/gateway?route=/telegram/webhook" }
   ]
 }

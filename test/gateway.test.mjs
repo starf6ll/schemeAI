@@ -768,6 +768,57 @@ test('admin credit adds arbitrary tokens only with the admin secret', async (t) 
   assert.equal(missing.statusCode, 404);
 });
 
+test('admin key creation mints keys only with the admin secret', async (t) => {
+  fallbackFixture(t);
+  process.env.ADMIN_CREDIT_SECRET = 'admin-fixture';
+  t.after(() => { delete process.env.ADMIN_CREDIT_SECRET; });
+  const store = new Map();
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(new URL(url).hostname, 'redis.example');
+    const body = JSON.parse(init.body);
+    function answer(command) {
+      const verb = command[0].toLowerCase();
+      if (verb === 'get') return { result: store.has(command[1]) ? store.get(command[1]) : null };
+      if (verb === 'set') {
+        store.set(command[1], command[2]);
+        return { result: 'OK' };
+      }
+      throw Error(`Unexpected Redis command ${verb}`);
+    }
+    return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+  });
+
+  const forbidden = await request('/api/admin/keys', 'POST', {
+    'x-admin-secret': 'wrong', 'content-type': 'application/json',
+  }, { millions: 100, count: 1 });
+  assert.equal(forbidden.statusCode, 403);
+  assert.equal(store.size, 0);
+
+  const created = await request('/api/admin/keys', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { millions: 100, count: 2 });
+  assert.equal(created.statusCode, 200);
+  assert.equal(created.data.ok, true);
+  assert.equal(created.data.created, 2);
+  assert.equal(created.data.tokenBalance, 100000000);
+  assert.equal(new Set(created.data.keys).size, 2);
+  for (const key of created.data.keys) {
+    assert.match(key, /^sk-[0-9A-Za-z]{32}$/);
+    assert.equal(String(store.get(`balance:${key}`)), '100000000');
+    assert.ok(store.has(`key:${key}`));
+  }
+
+  const tooMany = await request('/api/admin/keys', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { millions: 1, count: 501 });
+  assert.equal(tooMany.statusCode, 400);
+
+  const badMillions = await request('/api/admin/keys', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { millions: 0, count: 1 });
+  assert.equal(badMillions.statusCode, 400);
+});
+
 test('OpenAI tools are forwarded untouched for agentic clients', async (t) => {
   fallbackFixture(t);
   const capture = {};
