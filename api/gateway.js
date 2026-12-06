@@ -1,5 +1,6 @@
+import { timingSafeEqual } from 'node:crypto';
 import { getModels, findModel } from '../lib/catalog.js';
-import { chargeUsage, estimateTokens, extractApiKey, getAccount, getUsageHistory } from '../lib/auth.js';
+import { chargeUsage, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory } from '../lib/auth.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
 
 const jsonHeaders = {
@@ -17,6 +18,7 @@ function pathnameFrom(req) {
   const path = url.pathname.replace(/\/+$/, '') || '/';
   if (path === '/api/gateway') return url.searchParams.get('route')?.replace(/\/+$/, '') || '/';
   if (path === '/api/telegram/webhook') return '/telegram/webhook';
+  if (path === '/api/admin/credit') return '/admin/credit';
   return path;
 }
 
@@ -80,6 +82,20 @@ function fallbackHeaders(fallback) {
 
 function authError() {
   return { error: { message: 'A valid FreezerAI API key is required.', type: 'authentication_error', code: 'invalid_api_key' } };
+}
+
+// The admin credit route is for server-to-server use (FunPay review bonus and
+// manual operations). It is disabled until ADMIN_CREDIT_SECRET is configured.
+function adminSecretMatches(provided) {
+  const expected = process.env.ADMIN_CREDIT_SECRET;
+  if (!expected || typeof provided !== 'string' || !provided) return false;
+  const left = Buffer.from(provided);
+  const right = Buffer.from(expected);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+function headerValue(value) {
+  return Array.isArray(value) ? value[0] : value;
 }
 
 async function accountFor(req, res, { requireBalance = false } = {}) {
@@ -699,7 +715,7 @@ async function proxyCountTokens(req, res, body) {
 
 async function handler(req, res) {
   res.setHeader('access-control-allow-origin', '*');
-  res.setHeader('access-control-allow-headers', 'Authorization, Content-Type, X-API-Key, Api-Key, Anthropic-Version, Anthropic-Beta, Anthropic-Dangerous-Direct-Browser-Access');
+  res.setHeader('access-control-allow-headers', 'Authorization, Content-Type, X-API-Key, Api-Key, X-Admin-Secret, Anthropic-Version, Anthropic-Beta, Anthropic-Dangerous-Direct-Browser-Access');
   res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
   if (req.method === 'OPTIONS') return res.status(204).end();
   const path = pathnameFrom(req);
@@ -733,6 +749,36 @@ async function handler(req, res) {
       status: session.account.status,
       history: await getUsageHistory(session.apiKey),
     });
+  }
+
+  if (path === '/admin/credit') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST.' } }, { allow: 'POST' });
+    const authorization = String(req.headers.authorization || '');
+    const provided = headerValue(req.headers['x-admin-secret']) || authorization.match(/^Bearer\s+(.+)$/i)?.[1];
+    if (!adminSecretMatches(provided)) {
+      return sendJson(res, 403, { error: { message: 'Admin credit is forbidden.', type: 'permission_error' } });
+    }
+    try {
+      const body = await readJsonBody(req);
+      const apiKey = String(body.apiKey || body.key || '').trim();
+      const tokens = Math.floor(Number(body.tokens));
+      if (!apiKey || !Number.isSafeInteger(tokens) || tokens <= 0 || tokens > 1_000_000_000_000) {
+        return sendJson(res, 400, { error: { message: 'apiKey and a positive integer tokens value are required.', type: 'invalid_request_error' } });
+      }
+      const account = await creditApiKeyTokens(apiKey, tokens);
+      if (!account) return sendJson(res, 404, { error: { message: 'Key not found.', type: 'not_found_error' } });
+      return sendJson(res, 200, {
+        ok: true,
+        apiKey,
+        credited: tokens,
+        balance: account.balance,
+        status: account.status,
+        reason: typeof body.reason === 'string' ? body.reason : null,
+        orderId: typeof body.orderId === 'string' ? body.orderId : null,
+      });
+    } catch (error) {
+      return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
+    }
   }
 
   if (!['/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/messages/count_tokens'].includes(path)) return sendJson(res, 404, { error: { message: 'FreezerAI API route not found.', type: 'invalid_request_error' } });

@@ -714,6 +714,60 @@ test('a broken native Anthropic endpoint falls back to the OpenAI shim', async (
   assert.equal(capture.history.tokens, 7 * 50 * 3);
 });
 
+test('admin credit adds arbitrary tokens only with the admin secret', async (t) => {
+  fallbackFixture(t);
+  process.env.ADMIN_CREDIT_SECRET = 'admin-fixture';
+  t.after(() => { delete process.env.ADMIN_CREDIT_SECRET; });
+  let balance = 1000;
+  const record = JSON.stringify({ status: 'active', createdAt: new Date().toISOString() });
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(new URL(url).hostname, 'redis.example');
+    const body = JSON.parse(init.body);
+    function answer(command) {
+      const verb = command[0].toLowerCase();
+      if (verb === 'get') {
+        if (command[1] === 'key:sk-Fixture') return { result: record };
+        if (command[1] === 'key:sk-Missing') return { result: null };
+        if (command[1] === 'balance:sk-Fixture') return { result: String(balance) };
+        if (command[1] === 'balance:sk-Missing') return { result: null };
+        throw Error(`Unexpected Redis key ${command[1]}`);
+      }
+      if (verb === 'eval') {
+        assert.equal(command[3], 'balance:sk-Fixture');
+        balance += Number(command[4]);
+        return { result: balance };
+      }
+      throw Error(`Unexpected Redis command ${verb}`);
+    }
+    return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+  });
+
+  const wrong = await request('/api/admin/credit', 'POST', {
+    'x-admin-secret': 'wrong', 'content-type': 'application/json',
+  }, { apiKey: 'sk-Fixture', tokens: 250000 });
+  assert.equal(wrong.statusCode, 403);
+  assert.equal(balance, 1000);
+
+  const credited = await request('/api/admin/credit', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { apiKey: 'sk-Fixture', tokens: 250000, reason: 'review', orderId: '42' });
+  assert.equal(credited.statusCode, 200);
+  assert.equal(credited.data.ok, true);
+  assert.equal(credited.data.balance, 251000);
+  assert.equal(credited.data.orderId, '42');
+  assert.equal(balance, 251000);
+
+  const invalid = await request('/api/admin/credit', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { apiKey: 'sk-Fixture', tokens: 0 });
+  assert.equal(invalid.statusCode, 400);
+
+  const missing = await request('/api/admin/credit', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { apiKey: 'sk-Missing', tokens: 1 });
+  assert.equal(missing.statusCode, 404);
+});
+
 test('OpenAI tools are forwarded untouched for agentic clients', async (t) => {
   fallbackFixture(t);
   const capture = {};

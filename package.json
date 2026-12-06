@@ -9,7 +9,8 @@
     "start": "node server.mjs",
     "lint": "node --check api/gateway.js && node --check lib/catalog.js && node --check lib/auth.js && node --check lib/telegram.js && node --check web/views.mjs && node --check web/ui.mjs && node --check scripts/build.mjs && node --check server.mjs",
     "build": "node scripts/build.mjs",
-    "test": "node --test"
+    "test": "node --test",
+    "test:plugin": "python -m unittest discover -s funpay-plugin -p test_plugin.py"
   },
   "dependencies": {
     "@upstash/redis": "^1.35.0"

@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "apiBase": "https://freezerai.vercel.app",
+  "adminSecret": "CHANGE_ME_TO_ADMIN_CREDIT_SECRET",
+  "bonusPercent": 10,
+  "requestTimeout": 20,
+  "dryRun": false,
+  "notifyTelegram": true,
+  "minBonusTokens": 1
+}
