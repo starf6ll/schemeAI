@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -31,7 +32,7 @@ if TYPE_CHECKING:
     from cardinal import Cardinal
 
 NAME = "FreezerAI Review Bonus"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DESCRIPTION = (
     "Начисляет 10% от начального баланса ключей за отзыв 5 звёзд. "
     "Бонус делится поровну между всеми ключами заказа. Ядро Cardinal не изменяется."
@@ -76,6 +77,31 @@ def _mask_key(api_key: str) -> str:
     if not api_key or len(api_key) <= 12:
         return api_key
     return f"{api_key[:6]}…{api_key[-4:]}"
+
+
+def _normalize_text(text: str | None) -> str:
+    """Remove invisible characters that FunPay inserts to prevent copying.
+
+    FunPay wraps nicknames and sometimes message fragments with Unicode format
+    characters (U+2061, U+2063, zero-width spaces). A key like
+    ``sk-ABC...`` can therefore arrive as ``s\\u2063k-\\u2063A...`` and fail a
+    naive regex. We drop every format/control character except line breaks and
+    tabs, and normalize narrow/no-break spaces to a regular space.
+    """
+    if text is None:
+        return ""
+    value = str(text)
+    for space in ("\u00a0", "\u202f", "\u2009", "\u2007", "\u2060"):
+        value = value.replace(space, " ")
+    cleaned = []
+    for char in value:
+        if char in "\n\r\t":
+            cleaned.append(char)
+            continue
+        if unicodedata.category(char) in ("Cf", "Cc", "Cs", "Co", "Cn"):
+            continue
+        cleaned.append(char)
+    return "".join(cleaned)
 
 
 def _load_json(path: str, default: dict[str, Any]) -> dict[str, Any]:
@@ -196,7 +222,7 @@ def parse_token_amount(text: str | None) -> int:
     """Extract a token amount from an order title such as "1 000 000 токенов"."""
     if not text:
         return 0
-    normalized = str(text).replace("\u00a0", " ")
+    normalized = _normalize_text(text)
 
     pattern = re.compile(
         r"(\d[\d\s\u00a0.,]*)\s*(кк|kk|млн|million|m|к|k|тыс|thousand)?\s*"
@@ -230,7 +256,7 @@ def extract_keys(text: str | None) -> list[str]:
         return []
     seen: set[str] = set()
     keys: list[str] = []
-    for match in KEY_RE.finditer(str(text)):
+    for match in KEY_RE.finditer(_normalize_text(text)):
         key = match.group(0)
         if key not in seen:
             seen.add(key)
@@ -245,7 +271,7 @@ def _order_title(order: Any) -> str:
         except Exception:
             value = None
         if value:
-            return str(value)
+            return _normalize_text(value)
     return ""
 
 
@@ -315,7 +341,11 @@ def _credit_key(api_key: str, tokens: int, order_id: str) -> tuple[int, dict[str
 def _new_record(order: Any, keys: list[str], source: str) -> dict[str, Any]:
     fallback = parse_token_amount(_order_title(order))
     balances: dict[str, int | None] = {}
-    if keys:
+    # For recovered orders the current balance is not the starting balance: the
+    # buyer may already have spent tokens. The order title is the only reliable
+    # source of the amount that was delivered, so prefer it for recovery.
+    use_title = source == "recovered" and fallback > 0
+    if keys and not use_title:
         # A large order can contain ten or more keys. Fetch balances in parallel
         # so a slow FreezerAI response does not block Cardinal's delivery loop.
         with ThreadPoolExecutor(max_workers=min(8, len(keys))) as pool:
@@ -328,7 +358,7 @@ def _new_record(order: Any, keys: list[str], source: str) -> dict[str, Any]:
                     balances[api_key] = None
     entries = []
     for api_key in keys:
-        balance = balances.get(api_key)
+        balance = fallback if use_title else balances.get(api_key)
         if balance is None or balance <= 0:
             balance = fallback
         entries.append({
@@ -383,31 +413,218 @@ def capture_delivery(c: Cardinal, e: Any, *args: Any) -> None:
     )
 
 
+def _is_seller_message(c: Cardinal, message: Any) -> bool:
+    if getattr(message, "by_bot", False):
+        return True
+    author_id = getattr(message, "author_id", None)
+    account_id = getattr(getattr(c, "account", None), "id", None)
+    if author_id is not None and account_id is not None and author_id == account_id:
+        return True
+    author = getattr(message, "author", None)
+    username = getattr(getattr(c, "account", None), "username", None)
+    return bool(author and username and author == username)
+
+
+def _chat_id_candidates(c: Cardinal, order: Any) -> list[Any]:
+    raw = getattr(order, "chat_id", None)
+    candidates: list[Any] = []
+    if raw is not None:
+        candidates.append(raw)
+
+    chats: dict[Any, Any] = {}
+    try:
+        chats = c.account.get_chats() or {}
+    except Exception:
+        logger.debug("%s Не удалось получить список чатов.", LOGGER_PREFIX, exc_info=True)
+
+    if raw is not None:
+        shortcut = None
+        try:
+            if isinstance(raw, str):
+                shortcut = c.account.get_chat_by_node_name(raw)
+        except Exception:
+            shortcut = None
+        if shortcut is None:
+            for chat in chats.values():
+                if getattr(chat, "node_name", None) == raw:
+                    shortcut = chat
+                    break
+        shortcut_id = getattr(shortcut, "id", None) if shortcut is not None else None
+        if shortcut_id is not None and shortcut_id not in candidates:
+            candidates.append(shortcut_id)
+
+    buyer = getattr(order, "buyer_username", None)
+    if buyer:
+        for chat in chats.values():
+            if getattr(chat, "name", None) == buyer:
+                chat_id = getattr(chat, "id", None)
+                if chat_id is not None and chat_id not in candidates:
+                    candidates.append(chat_id)
+                break
+    return candidates
+
+
+def _history_messages(c: Cardinal, order: Any, max_pages: int = 8) -> list[Any]:
+    """Return the order chat history, including older pages when needed.
+
+    ``get_chat_history`` returns only the latest messages (50-100). A buyer can
+    have a long chat with several orders, so the delivery message may be outside
+    the first page. Walk backwards by message id until there is nothing new.
+    FunPay also accepts both the numeric chat id and the ``users-X-Y`` node
+    name; some Cardinal versions only resolve one of them, so try both.
+    """
+    if not getattr(order, "chat_id", None):
+        return []
+
+    buyer = getattr(order, "buyer_username", None)
+    chosen_id: Any = None
+    messages: list[Any] = []
+    seen_ids: set[Any] = set()
+
+    def add(batch: list[Any] | None) -> int:
+        added = 0
+        for message in batch or []:
+            message_id = getattr(message, "id", None)
+            if message_id is not None and message_id in seen_ids:
+                continue
+            if message_id is not None:
+                seen_ids.add(message_id)
+            messages.append(message)
+            added += 1
+        return added
+
+    for chat_id in _chat_id_candidates(c, order):
+        before = len(messages)
+        try:
+            add(c.account.get_chat_history(chat_id))
+        except Exception:
+            logger.debug("%s Не удалось прочитать историю чата %s.", LOGGER_PREFIX, chat_id, exc_info=True)
+        if len(messages) == before and buyer:
+            try:
+                add(c.account.get_chat_history(chat_id, interlocutor_username=buyer))
+            except Exception:
+                logger.debug("%s Повторное чтение истории чата %s не удалось.",
+                             LOGGER_PREFIX, chat_id, exc_info=True)
+        if len(messages) > before:
+            chosen_id = chat_id
+            break
+
+    if chosen_id is None:
+        return []
+
+    for _ in range(max_pages):
+        ids = [getattr(message, "id", None) for message in messages]
+        ids = [message_id for message_id in ids if isinstance(message_id, int) and message_id > 0]
+        if not ids:
+            break
+        oldest = min(ids)
+        try:
+            batch = c.account.get_chat_history(chosen_id, last_message_id=oldest)
+        except Exception:
+            break
+        if add(batch) == 0:
+            break
+    return messages
+
+
+def _message_text(message: Any) -> str:
+    try:
+        return _normalize_text(str(message))
+    except Exception:
+        return ""
+
+
+def _keys_after_order_message(c: Cardinal, order: Any, ordered: list[Any]) -> list[str]:
+    """Take keys from the delivery that follows the order's purchase message.
+
+    A chat can contain several orders, and a buyer may have bought keys before.
+    Scanning every seller message would credit keys that belong to another
+    order, so first locate the system message ``... оплатил заказ #ID`` and then
+    read the contiguous seller messages that follow it (the auto-delivery).
+    """
+    order_id = str(getattr(order, "id", "") or "")
+    if not order_id:
+        return []
+    anchor = None
+    for index, message in enumerate(ordered):
+        text = _message_text(message).lower()
+        if order_id.lower() in text and ("оплатил" in text or "paid" in text or "оплата" in text):
+            anchor = index
+    if anchor is None:
+        return []
+
+    collected: list[str] = []
+    for message in ordered[anchor + 1:anchor + 15]:
+        text = _message_text(message)
+        lowered = text.lower()
+        if "оплатил заказ #" in lowered or "вернул деньги" in lowered or "написал отзыв" in lowered:
+            break
+        if _is_seller_message(c, message):
+            collected.append(text)
+    return extract_keys("\n".join(collected))
+
+
+def _keys_by_title(c: Cardinal, order: Any, ordered: list[Any]) -> list[str]:
+    """Fallback: seller messages that mention this order's title."""
+    title = _order_title(order)
+    if not title:
+        return []
+    snippet = title[:40].lower()
+    matches = [
+        _message_text(message)
+        for message in ordered
+        if _is_seller_message(c, message) and snippet in _message_text(message).lower()
+    ]
+    return extract_keys("\n".join(matches))
+
+
 def _recover_record(c: Cardinal, order: Any) -> dict[str, Any] | None:
     """Recover keys for an order captured before the plugin was installed."""
     order_id = str(getattr(order, "id", "") or "")
     if not order_id:
         return None
     keys = extract_keys("\n".join(str(item) for item in (getattr(order, "order_secrets", None) or [])))
+    source = "secrets"
+    history: list[Any] = []
     if not keys:
-        try:
-            history = c.account.get_chat_history(order.chat_id)
-            seller_messages = []
-            for message in history:
-                author_id = getattr(message, "author_id", None)
-                if getattr(message, "by_bot", False) or (author_id is not None and author_id == c.account.id):
-                    seller_messages.append(str(message))
-            keys = extract_keys("\n".join(seller_messages))
-        except Exception:
-            logger.warning("%s Не удалось восстановить ключи заказа #%s из чата.", LOGGER_PREFIX, order_id)
-            logger.debug("TRACEBACK", exc_info=True)
+        history = _history_messages(c, order)
+        ordered = sorted(history, key=lambda message: getattr(message, "id", 0) or 0)
+        seller_count = sum(1 for message in ordered if _is_seller_message(c, message))
+        keys = _keys_after_order_message(c, order, ordered)
+        source = "anchor"
+        if not keys:
+            keys = _keys_by_title(c, order, ordered)
+            source = "title"
+        if not keys:
+            # Last resort: every seller message. Only trust it when the number of
+            # unique keys matches the order quantity; otherwise a key from a
+            # previous order could receive a bonus that belongs to this one.
+            every_key = extract_keys("\n".join(_message_text(message) for message in ordered))
+            expected = int(getattr(order, "amount", 1) or 1)
+            if every_key and len(every_key) == expected:
+                keys = every_key
+                source = "amount"
+            elif every_key:
+                logger.warning(
+                    "%s Заказ #%s: в чате %s ключей, а в заказе %s. Восстановление отменено, "
+                    "чтобы не начислить бонус чужим ключам.",
+                    LOGGER_PREFIX, order_id, len(every_key), expected,
+                )
+        logger.info(
+            "%s Заказ #%s: история чата — %s сообщений, сообщений продавца — %s, "
+            "ключей — %s (%s).",
+            LOGGER_PREFIX, order_id, len(history), seller_count, len(keys), source,
+        )
     if not keys:
+        logger.warning("%s Заказ #%s: ключи не найдены ни в секретах, ни в истории чата.",
+                       LOGGER_PREFIX, order_id)
         return None
     record = _new_record(order, keys, "recovered")
+    record["recoveryMethod"] = source
     with _lock:
         _data["orders"][order_id] = record
         _save_data()
-    logger.info("%s Заказ #%s: ключи восстановлены (%s).", LOGGER_PREFIX, order_id, len(keys))
+    logger.info("%s Заказ #%s: ключи восстановлены (%s, %s).", LOGGER_PREFIX, order_id, len(keys), source)
     return record
 
 
@@ -420,39 +637,21 @@ def _notify(c: Cardinal, text: str) -> None:
         logger.debug("%s Не удалось отправить уведомление в Telegram.", LOGGER_PREFIX, exc_info=True)
 
 
-def _process_review(c: Cardinal, obj: Any) -> None:
-    # Cardinal can deliver the same feedback through both NEW_MESSAGE and
-    # LAST_CHAT_MESSAGE_CHANGED. Serialize processing so a single review cannot
-    # be credited twice by two threads.
-    with _process_lock:
-        _process_review_locked(c, obj)
-
-
-def _process_review_locked(c: Cardinal, obj: Any) -> None:
+def _reply(c: Cardinal, chat_id: Any, text: str) -> None:
+    logger.info("%s %s", LOGGER_PREFIX, text)
+    if chat_id is None or not getattr(c, "telegram", None):
+        return
     try:
-        order = c.get_order_from_object(obj)
+        c.telegram.bot.send_message(chat_id, text)
     except Exception:
-        logger.warning("%s Не удалось получить заказ по сообщению с отзывом.", LOGGER_PREFIX)
+        logger.warning("%s Не удалось отправить ответ в Telegram.", LOGGER_PREFIX)
         logger.debug("TRACEBACK", exc_info=True)
-        return
-    if order is None:
-        return
 
-    review = getattr(order, "review", None)
-    if not review or getattr(review, "stars", None) != 5:
-        return
 
-    order_id = str(getattr(order, "id", "") or "")
-    with _lock:
-        record = _data["orders"].get(order_id)
-    if record is None:
-        record = _recover_record(c, order)
-    if record is None:
-        logger.warning("%s Отзыв 5★ по заказу #%s, но ключи не найдены.", LOGGER_PREFIX, order_id)
-        return
-
+def _credit_record(c: Cardinal, record: dict[str, Any], order_id: str, review: Any,
+                   notify: bool = True) -> int:
     if record.get("credited"):
-        return
+        return 0
 
     secret = str(_config.get("adminSecret") or "")
     if not secret:
@@ -460,12 +659,12 @@ def _process_review_locked(c: Cardinal, obj: Any) -> None:
             "%s Отзыв 5★ по заказу #%s, но adminSecret не задан в %s или FREEZERAI_ADMIN_SECRET.",
             LOGGER_PREFIX, order_id, CONFIG_PATH,
         )
-        return
+        return 0
 
     entries = record.get("keys") or []
     count = len(entries)
     if not count:
-        return
+        return 0
 
     bonus_percent = float(_config.get("bonusPercent", 10))
     minimum = int(_config.get("minBonusTokens", 1))
@@ -523,12 +722,122 @@ def _process_review_locked(c: Cardinal, obj: Any) -> None:
         record["lastError"] = None if not failures else f"failed: {len(failures)}"
         _save_data()
 
-    if total_credited > 0:
+    if total_credited > 0 and notify:
         message = (
             f"FreezerAI: отзыв 5★ по заказу #{order_id}. "
             f"Начислено {total_credited:,} токенов на {count} ключ(ей).".replace(",", " ")
         )
         threading.Thread(target=_notify, args=(c, message), daemon=True).start()
+    return total_credited
+
+
+def _process_review(c: Cardinal, obj: Any) -> None:
+    # Cardinal can deliver the same feedback through both NEW_MESSAGE and
+    # LAST_CHAT_MESSAGE_CHANGED. Serialize processing so a single review cannot
+    # be credited twice by two threads.
+    with _process_lock:
+        _process_review_locked(c, obj)
+
+
+def _process_review_locked(c: Cardinal, obj: Any) -> None:
+    try:
+        order = c.get_order_from_object(obj)
+    except Exception:
+        logger.warning("%s Не удалось получить заказ по сообщению с отзывом.", LOGGER_PREFIX)
+        logger.debug("TRACEBACK", exc_info=True)
+        return
+    if order is None:
+        return
+
+    review = getattr(order, "review", None)
+    if not review or getattr(review, "stars", None) != 5:
+        return
+
+    order_id = str(getattr(order, "id", "") or "")
+    with _lock:
+        record = _data["orders"].get(order_id)
+    if record is None:
+        record = _recover_record(c, order)
+    if record is None:
+        logger.warning("%s Отзыв 5★ по заказу #%s, но ключи не найдены.", LOGGER_PREFIX, order_id)
+        return
+
+    _credit_record(c, record, order_id, review)
+
+
+def _bonus_by_order_id(c: Cardinal, order_id: str, chat_id: Any = None) -> None:
+    """Manual retry for a specific order: /bonus ORDER_ID."""
+    try:
+        order = c.account.get_order(order_id)
+    except Exception as error:
+        _reply(c, chat_id, f"Заказ #{order_id} не найден: {error}")
+        return
+    if order is None:
+        _reply(c, chat_id, f"Заказ #{order_id} не найден.")
+        return
+
+    review = getattr(order, "review", None)
+    if not review or getattr(review, "stars", None) != 5:
+        _reply(c, chat_id, f"У заказа #{order_id} нет отзыва на 5★.")
+        return
+
+    with _lock:
+        record = _data["orders"].get(order_id)
+    if record is None:
+        record = _recover_record(c, order)
+    if record is None:
+        _reply(c, chat_id, f"Ключи заказа #{order_id} не найдены.")
+        return
+
+    already_credited = int(record.get("totalCredited") or 0)
+    credited = _credit_record(c, record, order_id, review, notify=False)
+    if credited:
+        _reply(c, chat_id, f"Заказ #{order_id}: начислено {credited:,} токенов.".replace(",", " "))
+    elif already_credited:
+        _reply(c, chat_id, f"Заказ #{order_id}: бонус уже начислен ({already_credited:,} токенов).".replace(",", " "))
+    else:
+        _reply(c, chat_id, f"Заказ #{order_id}: начислять нечего, смотри лог.")
+
+
+def _is_authorized(tg: Any, message: Any) -> bool:
+    user_id = getattr(getattr(message, "from_user", None), "id", None)
+    authorized = getattr(tg, "authorized_users", None)
+    if authorized is None:
+        return True
+    return user_id in authorized
+
+
+def _register_telegram(c: Cardinal) -> None:
+    tg = getattr(c, "telegram", None)
+    if tg is None:
+        return
+    try:
+        c.add_telegram_commands(UUID, [
+            ("bonus", "Начислить бонус за отзыв по номеру заказа", True),
+        ])
+    except Exception:
+        logger.debug("%s Не удалось зарегистрировать команду /bonus.", LOGGER_PREFIX, exc_info=True)
+
+    def handler(message: Any) -> None:
+        # The bot can receive messages from strangers who know its username.
+        # Only Cardinal's authorized Telegram users may trigger credits.
+        if not _is_authorized(tg, message):
+            logger.warning("%s Команда /bonus отклонена: пользователь не авторизован.", LOGGER_PREFIX)
+            return
+        text = (getattr(message, "text", "") or "").strip()
+        parts = text.split()
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        if len(parts) < 2:
+            _reply(c, chat_id, "Формат: /bonus STA8GV64")
+            return
+        order_id = parts[1].lstrip("#").strip()
+        threading.Thread(target=_bonus_by_order_id, args=(c, order_id, chat_id), daemon=True).start()
+
+    try:
+        tg.msg_handler(handler, func=lambda m: (getattr(m, "text", "") or "").strip().lower().startswith("/bonus"))
+    except Exception:
+        logger.warning("%s Не удалось подключить команду /bonus.", LOGGER_PREFIX)
+        logger.debug("TRACEBACK", exc_info=True)
 
 
 def review_handler(c: Cardinal, e: Any, *args: Any) -> None:
@@ -562,10 +871,11 @@ def pre_init(c: Cardinal, *args: Any) -> None:
             "%s adminSecret не задан. Создай %s или переменную FREEZERAI_ADMIN_SECRET.",
             LOGGER_PREFIX, CONFIG_PATH,
         )
+    _register_telegram(c)
     logger.info(
-        "%s Готов. API: %s, бонус: %s%%, режим: %s.",
-        LOGGER_PREFIX, _config["apiBase"], _config["bonusPercent"],
-        "dry-run" if _config.get("dryRun") else "live",
+        "%s v%s готов. API: %s, бонус: %s%%, заказов в памяти: %s, режим: %s.",
+        LOGGER_PREFIX, VERSION, _config["apiBase"], _config["bonusPercent"],
+        len(_data["orders"]), "dry-run" if _config.get("dryRun") else "live",
     )
 
 

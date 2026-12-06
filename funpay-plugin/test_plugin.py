@@ -123,6 +123,146 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(plugin.parse_token_amount(""), 0)
         self.assertEqual(plugin.parse_token_amount(None), 0)
 
+    def test_ignores_funpay_invisible_separators_inside_keys(self):
+        first = "sk-" + "A" * 32
+        second = "sk-" + "b" * 32
+        broken_first = "sk-" + "\u2063".join(first[3:])
+        text = f"\u2061Ключ 1: {broken_first}\n\u2061Ключ 2: {second}"
+        self.assertEqual(plugin.extract_keys(text), [first, second])
+
+    def test_normalizes_narrow_spaces_in_amounts(self):
+        self.assertEqual(plugin.parse_token_amount("1\u202f000\u202f000 токенов"), 1_000_000)
+        self.assertEqual(plugin.parse_token_amount("1\u00a0000\u00a0000 токенов"), 1_000_000)
+
+
+class FakeMessage:
+    def __init__(self, message_id, text, author_id=1, by_bot=True, author="seller"):
+        self.id = message_id
+        self.text = text
+        self.author_id = author_id
+        self.by_bot = by_bot
+        self.author = author
+
+    def __str__(self):
+        return self.text or ""
+
+
+class FakeAccount:
+    def __init__(self, pages, account_id=1, username="seller"):
+        self.pages = pages
+        self.id = account_id
+        self.username = username
+        self.calls = []
+
+    def get_chat_history(self, chat_id, last_message_id=None, interlocutor_username=None, from_id=0):
+        self.calls.append((chat_id, last_message_id, interlocutor_username))
+        if last_message_id is None:
+            return list(self.pages.get("latest", []))
+        return list(self.pages.get(last_message_id, []))
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.old_config = dict(plugin._config)
+        self.old_data = plugin._data
+        self.old_save = plugin._save_data
+        plugin._config = {**plugin.DEFAULT_CONFIG, "adminSecret": "test-secret", "notifyTelegram": False}
+        plugin._data = {"orders": {}}
+        plugin._save_data = lambda: None
+
+    def tearDown(self):
+        plugin._config = self.old_config
+        plugin._data = self.old_data
+        plugin._save_data = self.old_save
+
+    def test_recovery_scans_older_pages_and_uses_title_balance(self):
+        first = "sk-" + "A" * 32
+        second = "sk-" + "B" * 32
+        broken = "sk-" + "\u2063".join(first[3:])
+        latest = [FakeMessage(150, "Спасибо за покупку!")]
+        older = [
+            FakeMessage(89, "Покупатель buyer оплатил заказ #123. ChatGPT, Токены"),
+            FakeMessage(90, f"Ваши ключи:\n{broken}\n{second}"),
+            FakeMessage(91, "Проверьте баланс в кабинете."),
+        ]
+        account = FakeAccount({"latest": latest, 150: older})
+        cardinal = FakeCardinal(FakeOrder(title="1 МЛН ТОКЕНОВ | 2 шт.", amount=2))
+        cardinal.account = account
+
+        record = plugin._recover_record(cardinal, cardinal.order)
+
+        self.assertIsNotNone(record)
+        self.assertEqual([entry["apiKey"] for entry in record["keys"]], [first, second])
+        self.assertEqual([entry["initialBalance"] for entry in record["keys"]], [1_000_000, 1_000_000])
+        self.assertEqual(record["source"], "recovered")
+        self.assertEqual(record["recoveryMethod"], "anchor")
+        self.assertEqual(account.calls[0][1], None)
+        self.assertEqual(account.calls[1][1], 150)
+
+    def test_recovery_ignores_keys_of_previous_orders(self):
+        old_key = "sk-" + "D" * 32
+        first = "sk-" + "A" * 32
+        second = "sk-" + "B" * 32
+        history = [
+            FakeMessage(10, "Покупатель buyer оплатил заказ #OLD. ChatGPT, Токены"),
+            FakeMessage(11, f"Ваш ключ:\n{old_key}"),
+            FakeMessage(20, "Покупатель buyer оплатил заказ #123. ChatGPT, Токены"),
+            FakeMessage(21, f"Вы приобрели «1 МЛН ТОКЕНОВ, 2 шт.»:\n{first}\n{second}"),
+            FakeMessage(22, "Другая информация."),
+            FakeMessage(23, "Спасибо!", author_id=999, by_bot=False, author="buyer"),
+        ]
+        account = FakeAccount({"latest": history})
+        cardinal = FakeCardinal(FakeOrder(title="1 МЛН ТОКЕНОВ | 2 шт.", amount=2))
+        cardinal.account = account
+
+        record = plugin._recover_record(cardinal, cardinal.order)
+
+        self.assertIsNotNone(record)
+        self.assertEqual([entry["apiKey"] for entry in record["keys"]], [first, second])
+        self.assertEqual(record["recoveryMethod"], "anchor")
+
+    def test_recovery_refuses_ambiguous_key_count(self):
+        history = [
+            FakeMessage(10, f"Ключ:\n{'sk-' + 'D' * 32}"),
+            FakeMessage(11, f"Ключ:\n{'sk-' + 'E' * 32}"),
+        ]
+        account = FakeAccount({"latest": history})
+        cardinal = FakeCardinal(FakeOrder(title="1 МЛН ТОКЕНОВ", amount=1))
+        cardinal.account = account
+
+        record = plugin._recover_record(cardinal, cardinal.order)
+
+        self.assertIsNone(record)
+        self.assertEqual(plugin._data["orders"], {})
+
+    def test_recovery_falls_back_to_all_messages_when_seller_filter_fails(self):
+        key = "sk-" + "C" * 32
+        message = FakeMessage(10, f"Ключ: {key}", author_id=999, by_bot=False, author="unknown")
+        account = FakeAccount({"latest": [message]})
+        cardinal = FakeCardinal(FakeOrder(title="1 000 000 токенов"))
+        cardinal.account = account
+
+        record = plugin._recover_record(cardinal, cardinal.order)
+
+        self.assertIsNotNone(record)
+        self.assertEqual(record["keys"][0]["apiKey"], key)
+        self.assertEqual(record["keys"][0]["initialBalance"], 1_000_000)
+
+
+class TelegramGuardTests(unittest.TestCase):
+    def test_only_authorized_users_can_run_bonus(self):
+        class Telegram:
+            authorized_users = {1}
+
+        class Message:
+            def __init__(self, user_id):
+                self.from_user = types.SimpleNamespace(id=user_id)
+
+        self.assertTrue(plugin._is_authorized(Telegram(), Message(1)))
+        self.assertFalse(plugin._is_authorized(Telegram(), Message(2)))
+        # If Cardinal does not expose the list, keep the previous behaviour.
+        self.assertTrue(plugin._is_authorized(object(), Message(2)))
+
 
 class BonusTests(unittest.TestCase):
     def setUp(self):
