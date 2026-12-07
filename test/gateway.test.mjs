@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import gateway, { impersonationPrompt, upstreamUrl } from '../api/gateway.js';
 import { blockApiKey, estimateTokens, getChargeRate, setChargeRate, unblockApiKey } from '../lib/auth.js';
 import { getModels, groupRank, isListedModel, snapshotModels } from '../lib/catalog.js';
+import catalogEntries from '../model-catalog.json' with { type: 'json' };
 import { renderPage } from '../web/views.mjs';
 
 async function request(url, method = 'GET', headers = {}, body) {
@@ -53,17 +54,18 @@ test('Telegram webhook rejects unsigned POST and non-POST', async () => {
   assert.equal((await request('/api/telegram/webhook')).statusCode, 405);
 });
 
-test('catalog priority is GPT, Claude, GLM, DeepSeek, then the rest', () => {
+test('catalog priority is GPT, Claude, GLM, DeepSeek, MiniMax, then the rest', () => {
   const ranks = snapshotModels().map((model) => groupRank(model.id));
   for (let index = 1; index < ranks.length; index += 1) {
     assert.ok(ranks[index] >= ranks[index - 1], 'model groups must stay ordered');
   }
-  assert.deepEqual([...new Set(ranks)], [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual([...new Set(ranks)], [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(groupRank('minimax-m4'), 8);
 });
 
 test('snapshot and prerendered pages use the verified catalog without explaining the billing conversion', () => {
   const models = snapshotModels();
-  assert.equal(new Set(models.map((model) => model.id)).size, 25);
+  assert.equal(new Set(models.map((model) => model.id)).size, catalogEntries.length);
   assert.equal(models.find((model) => model.id === 'claude-fable-5-2').multiplier, 10);
   for (const lang of ['ru', 'en']) for (const page of ['home', 'models', 'docs', 'dashboard']) {
     const html = renderPage(page, { lang, models, mode: 'openai', base: 'https://api.example.com' });
@@ -103,9 +105,15 @@ test('public catalog filters upstream responses, including an empty result', asy
     assert.equal(url, 'https://upstream.example/v1/models');
     return Response.json({ data: upstreamModels });
   });
-  assert.deepEqual((await request('/site-data/models')).data.data.map(({ id }) => id), ['gpt-6.2-sol']);
+  const merged = (await request('/site-data/models')).data.data.map(({ id }) => id);
+  assert.ok(merged.includes('gpt-6.2-sol'));
+  assert.ok(merged.includes('minimax-m4'));
+  assert.equal(merged.length, catalogEntries.length);
+  for (const { id } of excluded) assert.ok(!merged.includes(id), `${id} must stay filtered`);
   upstreamModels = excluded;
-  assert.deepEqual(await getModels(), []);
+  const fallback = await getModels();
+  assert.equal(fallback.length, catalogEntries.length);
+  for (const { id } of excluded) assert.ok(!fallback.some((model) => model.id === id), `${id} must stay filtered`);
 });
 
 test('a stale Redis catalog is filtered on public and authenticated routes', async (t) => {
@@ -137,7 +145,9 @@ test('a stale Redis catalog is filtered on public and authenticated routes', asy
   for (const path of ['/site-data/models', '/v1/models']) {
     const response = await request(path, 'GET', { authorization: 'Bearer sk-Fixture' });
     assert.equal(response.statusCode, 200);
-    assert.deepEqual(response.data.data.map(({ id }) => id), ['gpt-6.2-sol']);
+    const ids = response.data.data.map(({ id }) => id);
+    assert.equal(ids.length, catalogEntries.length);
+    for (const { id } of excluded) assert.ok(!ids.includes(id), `${id} must stay filtered`);
   }
   assert.equal(catalogReads, 2);
 });
