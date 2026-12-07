@@ -1,35 +1,24 @@
-❄️ {TOKENS} tokens for Claude Fable 5.2, Opus 5.5 and Sonnet 5.5 — one key instead of three subscriptions.
+❄️ {TOKENS} tokens for Claude Fable 5.2, Opus 5.5 and Sonnet 5.5.
 
 {TIER_LINE}
 
-Why pay for every service separately? One API key opens Claude, GPT, GLM, Grok and DeepSeek in any client: Claude Code, Codex CLI, OpenCode, Cursor, VS Code.
+One key for the whole catalog — Claude, GPT, GLM, Grok, DeepSeek. No subscription, and nobody logs into your account.
 
-🔑 Already inside your key
-• {TOKENS} tokens — delivered automatically right after payment
-• Claude Fable 5.2 · Opus 5.5 · Sonnet 5.5 and the whole model catalog
-• Personal dashboard: balance, history and spend per request
-• 🎁 +10% tokens for a 5-star review
+🔑 After payment you get in the chat
+• An API key with {TOKENS} tokens
+• A setup guide for Windows, macOS and Linux
+• A personal dashboard: balance, request history, spend per model
 
-⚡ Why it feels easy
-• The key lands in your chat within seconds — 24/7, no seller, no waiting
-• Checkout through FunPay's safe deal: the seller is paid only after you confirm
-• Tokens never expire — the balance waits until you need it
-• We help with setup — just send a message in chat
+💻 Works in Claude Code, Codex CLI, OpenCode, Cursor, Cline, VS Code, your own scripts and bots. OpenAI Chat Completions and Anthropic Messages are supported, so any client that accepts a custom API endpoint will work.
 
-💻 Connect in three steps
-1. Copy the key from the message after payment
-2. Paste it into your client as the API key
-3. Set the baseURL: https://freezerai.vercel.app/ (for OpenAI clients — https://freezerai.vercel.app/v1/)
+💰 Tokens do not expire and nothing renews by itself. You are charged only for what you actually use, and each model has its own rate. The exact balance is always in the dashboard.
 
-📚 Docs · Dashboard · Catalog
-https://freezerai.vercel.app/docs
-https://freezerai.vercel.app/dashboard
-https://freezerai.vercel.app/models
+🎁 Leave a 5-star review and I add another 10% of tokens to the same key.
 
-❔ The short version
-• This is not a subscription: one payment, no auto-renewals.
-• The key is for personal use.
-• Clients may count tokens their own way — the exact balance is in the dashboard.
-• Access runs through our API gateway, not an official subscription from OpenAI, Anthropic or any other model provider.
+⚡ Delivery is automatic, around the clock: the key and the guide arrive right after payment.
 
-❄️ FreezerAI — cold access to hot models.
+❗ The key is for one person, not for streaming bots. A Claude Pro subscription and the claude.ai web app are not included — this is API access.
+
+Something not connecting, or a question — message me in the order chat and I will help. If the key does not work through no fault of yours, I will replace it.
+
+⚠️ Access runs through the FreezerAI API gateway. This is not an official subscription from Anthropic, OpenAI or any other model provider.

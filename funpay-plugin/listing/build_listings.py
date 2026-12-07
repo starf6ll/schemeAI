@@ -95,30 +95,32 @@ def product_file(millions: float) -> str:
 
 def tier_line_ru(millions: float) -> str:
     if millions <= 6:
-        return "Идеальный запас, чтобы попробовать модели в деле и закрыть задачи недели."
+        return "Пробный объём: хватит, чтобы проверить модели на своих задачах."
     if millions <= 35:
-        return "Комфортный запас для ежедневной работы с кодом, текстами и анализом."
+        return "Рабочий объём на несколько недель обычной работы."
     if millions <= 150:
-        return "Запас для больших проектов, длинных сессий и работы в нескольких инструментах."
-    return "Максимальный запас — на месяцы интенсивной разработки без мыслей о лимитах."
+        return "На большие проекты и несколько инструментов сразу."
+    return "С запасом на месяцы работы."
 
 
 def tier_line_en(millions: float) -> str:
     if millions <= 6:
-        return "A perfect starter reserve to try the models out and clear a week of tasks."
+        return "A trial volume: enough to test the models on your own tasks."
     if millions <= 35:
-        return "A comfortable reserve for daily work with code, copy and analysis."
+        return "A working volume for a few weeks of regular use."
     if millions <= 150:
-        return "A reserve for big projects, long sessions and several tools at once."
-    return "The maximum reserve — months of intensive development without thinking about limits."
+        return "Enough for big projects and several tools at once."
+    return "A reserve for months of work."
 
 
 def title_claude_ru(millions: float) -> str:
-    return f"❄️ {vol_ru(millions)} ТОКЕНОВ · Claude Fable 5.2 × Opus 5.5 × Sonnet 5.5 · 🔑 API-ключ · ⚡ Автовыдача за секунды · 🎁 +10%"
+    return (f"❄️ API КЛЮЧ {tokens_ru(millions)} / {vol_ru(millions)} ТОКЕНОВ • "
+            f"CLAUDE FABLE 5.2 • OPUS 5.5 • SONNET 5.5 • ⚡ АВТОВЫДАЧА • 🎁 +10% ЗА ОТЗЫВ")
 
 
 def title_claude_en(millions: float) -> str:
-    return f"❄️ {vol_en(millions)} TOKENS · Claude Fable 5.2 × Opus 5.5 × Sonnet 5.5 · 🔑 API Key · ⚡ Instant delivery · 🎁 +10%"
+    return (f"❄️ API KEY {tokens_en(millions)} / {vol_en(millions)} TOKENS • "
+            f"CLAUDE FABLE 5.2 • OPUS 5.5 • SONNET 5.5 • ⚡ INSTANT • 🎁 +10% FOR REVIEW")
 
 
 def title_plain_ru(millions: float, models: str) -> str:
