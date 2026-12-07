@@ -46,7 +46,14 @@
   }
 
   function icon(name, className) {
-    return node('svg', { class: className || '', 'aria-hidden': 'true', html: `<use href="#${name}"></use>` });
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    if (className) svg.setAttribute('class', className);
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', `#${name}`);
+    svg.append(use);
+    return svg;
   }
 
   function number(value, fallback = 0) {
