@@ -4,17 +4,19 @@
   "apiKey": "sk-...",
   "model": "glm-5.2",
   "visionModel": "gpt-6-luna",
-  "maxTokens": 700,
-  "temperature": 0.4,
-  "maxChars": 700,
-  "replyDelay": 4,
-  "historyLimit": 12,
+  "maxTokens": 600,
+  "temperature": 0.25,
+  "maxChars": 350,
+  "replyDelay": 2.0,
+  "historyLimit": 8,
   "greetingWindowHours": 0,
-  "operatorPauseHours": 24,
+  "operatorPauseHours": 24.0,
   "operatorCommand": "!оператор",
+  "panelPort": 8787,
+  "panelUrl": "",
   "greetingRu": "[🤖 Ответ создан ИИ-ассистентом. Чтобы позвать человека, отправьте команду «!оператор».]",
   "greetingEn": "[🤖 This reply was written by an AI assistant. To reach a human, send «!operator».]",
-  "knowledge": "FreezerAI — магазин доступа к нейросетям через API.\n• Сайт: https://freezerai.vercel.app\n• Кабинет: https://freezerai.vercel.app/dashboard — там баланс в токенах и ключи sk-...\n• API совместим с OpenAI (base_url: https://freezerai.vercel.app/v1) и с Anthropic.\n• Модели: ChatGPT GPT-6.2, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.2 Terra; Claude Fable 5.2, Opus 5.5, Sonnet 5.5; GLM 5.3, GLM 5.3 Flash, GLM 5.2; Grok 4.7.\n• После оплаты ключ выдаётся в чате FunPay. В клиенте нужно указать base_url и ключ.\n• Поддержка — в этом чате FunPay. Если нужен человек, покупатель пишет «!оператор».",
+  "knowledge": "FreezerAI — доступ к нейросетям через API.\n• Сайт: https://freezerai.vercel.app\n• Кабинет (баланс и ключи): https://freezerai.vercel.app/dashboard\n• API совместим с OpenAI: base_url https://freezerai.vercel.app/v1. Есть и Anthropic-совместимый режим.\n• Ключ sk-… выдаётся в чате FunPay сразу после оплаты. В клиенте укажи base_url и ключ.\n• Поддержка — в этом чате FunPay. Человек — по команде «!оператор».\n• Модели API (ID — публичное имя для поля model). Множители и наценки не раскрываются.\n  ChatGPT: gpt-6.2-sol (GPT 6.2 Sol), gpt-6.2-astra (GPT 6.2 Astra), gpt-6.1-sol, gpt-6.1-terra,\n  gpt-6-sol, gpt-6-astra, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna.\n  Claude: claude-fable-5-2 (Fable 5.2), claude-fable-5-1, claude-opus-5-5 (Opus 5.5),\n  claude-sonnet-5-5 (Sonnet 5.5), claude-sonnet-5-5-high, claude-haiku-5-5,\n  claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-sonnet-4-6, claude-sonnet-4-5, claude-haiku-4-5.\n  GLM: glm-5.3 (GLM 5.3), glm-5.3-flash (GLM 5.3 Flash), glm-5.2 (GLM 5.2).\n  DeepSeek: deepseek-v4-pro, deepseek-v4-flash, deepseek-v4.1-flash.\n  Gemini: gemini-4-neon-xhigh (Gemini 4 Neon XHigh).\n  Kimi: kimi-k3, kimi-k3.1-pro, kimi-k2.6, kimi-k2.\n  Grok: grok-4.7. Qwen: qwen3.8-max-0902, qwen4-max-preview.\n  MiniMax: minimax-m4, minimax-m3.1, minimax-m3.1-flash, minimax-m3.\n• Цены, наличие и ссылки — только из блока «ЛОТЫ» ниже, ничего не выдумывать.",
   "profiles": [
     {
       "id": "api",
@@ -31,5 +33,5 @@
   "notifyTelegram": false,
   "notifyOnOperator": true,
   "maxRepliesPerHour": 15,
-  "refreshMinutes": 10
+  "refreshMinutes": 10.0
 }

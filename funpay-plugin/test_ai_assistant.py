@@ -94,6 +94,12 @@ class PromptTests(unittest.TestCase):
         self.assertIn("Список лотов сейчас недоступен", prompt)
         self.assertIn("Не называй цены", prompt)
 
+    def test_catalog_rows_are_compact(self):
+        config = make_config()
+        prompt = ai.build_system_prompt(config["profiles"][0], LOTS[0], config, LOTS)
+        self.assertIn("• #84201002 · Claude · 10 млн · 990 ₽ · 2 шт", prompt)
+        self.assertNotIn("offer?id=84201002", prompt)
+
 
 class SafetyTests(unittest.TestCase):
     def setUp(self):
@@ -185,6 +191,51 @@ class LotMatchingTests(unittest.TestCase):
         self.assertTrue(ai._lot_enabled(LOTS[0]))
         self.assertFalse(ai._lot_enabled(LOTS[1]))
         self.assertTrue(ai._lot_enabled(None))
+
+
+class PanelTests(unittest.TestCase):
+    def test_panel_url_uses_configured_port(self):
+        self.assertEqual(ai._panel_url(make_config(panelPort=9123)), "http://127.0.0.1:9123/")
+
+    def test_panel_url_override_is_normalized(self):
+        config = make_config(panelUrl="https://panel.example.com")
+        self.assertEqual(ai._panel_url(config), "https://panel.example.com/")
+        self.assertEqual(make_config(panelUrl="javascript:alert(1)")["panelUrl"], "")
+
+    def test_panel_command_sends_link(self):
+        class Bot:
+            def __init__(self):
+                self.sent = []
+
+            def send_message(self, chat_id, text):
+                self.sent.append(text)
+
+        class Telegram:
+            authorized_users = None
+
+            def __init__(self):
+                self.bot = Bot()
+
+        class Cardinal:
+            def __init__(self):
+                self.telegram = Telegram()
+
+        class Chat:
+            id = 42
+
+        class User:
+            id = 1
+
+        class Message:
+            text = "/panel"
+            chat = Chat()
+            from_user = User()
+
+        cardinal = Cardinal()
+        ai._admin_command(cardinal, cardinal.telegram, Message())
+        self.assertTrue(cardinal.telegram.bot.sent)
+        self.assertIn("/", cardinal.telegram.bot.sent[0])
+        self.assertIn("127.0.0.1", cardinal.telegram.bot.sent[0])
 
 
 class ReplyTests(unittest.TestCase):

@@ -32,16 +32,25 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CARDINAL = Path(r"C:\Users\MSI\Downloads\FunPayCardinal-main")
 
-DEFAULT_KNOWLEDGE = """FreezerAI — магазин доступа к нейросетям через API.
+DEFAULT_KNOWLEDGE = """FreezerAI — доступ к нейросетям через API.
 • Сайт: https://freezerai.vercel.app
-• Кабинет: https://freezerai.vercel.app/dashboard — там баланс в токенах и ключи sk-...
-• API совместим с OpenAI (base_url: https://freezerai.vercel.app/v1) и с Anthropic.
-• Ключ выглядит как sk-...; он виден в кабинете, баланс расходуется по мере генерации.
-• Модели: ChatGPT GPT-6.2, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.2 Terra;
-  Claude Fable 5.2, Opus 5.5, Sonnet 5.5; GLM 5.3, GLM 5.3 Flash, GLM 5.2; Grok 4.7.
-• После оплаты ключ выдаётся в чате FunPay. В клиенте нужно указать base_url и ключ.
-• Поддержка — в этом чате FunPay. Если нужен человек, покупатель пишет «!оператор».
-• Цены, наличие и ссылки на лоты — только из списка лотов, ничего не выдумывать."""
+• Кабинет (баланс и ключи): https://freezerai.vercel.app/dashboard
+• API совместим с OpenAI: base_url https://freezerai.vercel.app/v1. Есть и Anthropic-совместимый режим.
+• Ключ sk-… выдаётся в чате FunPay сразу после оплаты. В клиенте укажи base_url и ключ.
+• Поддержка — в этом чате FunPay. Человек — по команде «!оператор».
+• Модели API (ID — публичное имя для поля model). Множители и наценки не раскрываются.
+  ChatGPT: gpt-6.2-sol (GPT 6.2 Sol), gpt-6.2-astra (GPT 6.2 Astra), gpt-6.1-sol, gpt-6.1-terra,
+  gpt-6-sol, gpt-6-astra, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna.
+  Claude: claude-fable-5-2 (Fable 5.2), claude-fable-5-1, claude-opus-5-5 (Opus 5.5),
+  claude-sonnet-5-5 (Sonnet 5.5), claude-sonnet-5-5-high, claude-haiku-5-5,
+  claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-sonnet-4-6, claude-sonnet-4-5, claude-haiku-4-5.
+  GLM: glm-5.3 (GLM 5.3), glm-5.3-flash (GLM 5.3 Flash), glm-5.2 (GLM 5.2).
+  DeepSeek: deepseek-v4-pro, deepseek-v4-flash, deepseek-v4.1-flash.
+  Gemini: gemini-4-neon-xhigh (Gemini 4 Neon XHigh).
+  Kimi: kimi-k3, kimi-k3.1-pro, kimi-k2.6, kimi-k2.
+  Grok: grok-4.7. Qwen: qwen3.8-max-0902, qwen4-max-preview.
+  MiniMax: minimax-m4, minimax-m3.1, minimax-m3.1-flash, minimax-m3.
+• Цены, наличие и ссылки — только из блока «ЛОТЫ» ниже, ничего не выдумывать."""
 
 DEFAULT_CONFIG = {
     "enabled": True,
@@ -49,14 +58,16 @@ DEFAULT_CONFIG = {
     "apiKey": "",
     "model": "glm-5.2",
     "visionModel": "gpt-6-luna",
-    "maxTokens": 700,
-    "temperature": 0.4,
-    "maxChars": 700,
-    "replyDelay": 4,
-    "historyLimit": 12,
+    "maxTokens": 600,
+    "temperature": 0.25,
+    "maxChars": 350,
+    "replyDelay": 2,
+    "historyLimit": 8,
     "greetingWindowHours": 0,
     "operatorPauseHours": 24,
     "operatorCommand": "!оператор",
+    "panelPort": 8787,
+    "panelUrl": "",
     "greetingRu": (
         "[🤖 Ответ создан ИИ-ассистентом. Чтобы позвать человека, "
         "отправьте команду «!оператор».]"
@@ -92,7 +103,7 @@ EDITABLE = {
     "maxChars", "replyDelay", "historyLimit", "greetingWindowHours", "operatorPauseHours",
     "operatorCommand", "greetingRu", "greetingEn", "knowledge", "defaultProfileId",
     "unmappedLotsEnabled", "replyToImages", "notifyTelegram", "notifyOnOperator",
-    "maxRepliesPerHour", "refreshMinutes",
+    "maxRepliesPerHour", "refreshMinutes", "panelPort", "panelUrl",
 }
 PROFILE_FIELDS = ("id", "name", "emoji", "enabled", "prompt")
 
@@ -212,11 +223,14 @@ def normalize_config(raw: dict) -> dict:
                 lots[key] = {"enabled": bool(entry), "profileId": default_id}
     config["lots"] = lots
 
-    config["maxTokens"] = int(clamp(config.get("maxTokens"), 128, 4000, 700))
-    config["temperature"] = clamp(config.get("temperature"), 0.0, 1.5, 0.4)
-    config["maxChars"] = int(clamp(config.get("maxChars"), 120, 3000, 700))
-    config["replyDelay"] = clamp(config.get("replyDelay"), 0.0, 30.0, 4.0)
-    config["historyLimit"] = int(clamp(config.get("historyLimit"), 0, 40, 12))
+    config["maxTokens"] = int(clamp(config.get("maxTokens"), 128, 4000, 600))
+    config["temperature"] = clamp(config.get("temperature"), 0.0, 1.5, 0.25)
+    config["maxChars"] = int(clamp(config.get("maxChars"), 120, 3000, 350))
+    config["replyDelay"] = clamp(config.get("replyDelay"), 0.0, 30.0, 2.0)
+    config["historyLimit"] = int(clamp(config.get("historyLimit"), 0, 40, 8))
+    config["panelPort"] = int(clamp(config.get("panelPort"), 1, 65535, 8787))
+    panel_url = str(config.get("panelUrl") or "").strip()
+    config["panelUrl"] = panel_url if re.match(r"^https?://", panel_url) else ""
     config["greetingWindowHours"] = clamp(config.get("greetingWindowHours"), 0, 720, 24)
     config["operatorPauseHours"] = clamp(config.get("operatorPauseHours"), 0.1, 720, 24)
     config["maxRepliesPerHour"] = int(clamp(config.get("maxRepliesPerHour"), 1, 200, 15))
@@ -443,6 +457,14 @@ def serve(cardinal: Path, host: str, port: int, open_browser: bool) -> None:
     if server is None:
         print(f"Не удалось занять порт {port}. Закрой другой экземпляр панели.", file=sys.stderr)
         raise SystemExit(1)
+
+    try:
+        config = load_config(paths)
+        if int(config.get("panelPort") or 0) != chosen:
+            config["panelPort"] = chosen
+            save_config(paths, config)
+    except Exception:
+        print("Не удалось записать порт панели в конфиг.", file=sys.stderr)
 
     url = f"http://{host}:{chosen}/"
     print("─" * 62)
