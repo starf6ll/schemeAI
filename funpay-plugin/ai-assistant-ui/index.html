@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#081421">
+  <meta name="robots" content="noindex">
+  <title>FreezerAI · AI Assistant</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <svg class="sprite" aria-hidden="true">
+    <symbol id="i-snow" viewBox="0 0 24 24"><path d="M12 2v20M3.6 6.8l16.8 10.4M20.4 6.8L3.6 17.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M12 2l-2.4 2.4M12 2l2.4 2.4M12 22l-2.4-2.4M12 22l2.4-2.4M3.6 6.8l3.2.6M3.6 6.8l.6 3.2M20.4 17.2l-3.2-.6M20.4 17.2l-.6-3.2M20.4 6.8l-3.2.6M20.4 6.8l-.6 3.2M3.6 17.2l3.2-.6M3.6 17.2l.6-3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 15.2A8.4 8.4 0 0 1 8.8 4 8.4 8.4 0 1 0 20 15.2Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.5 1.5M17.1 17.1l1.5 1.5M18.6 5.4l-1.5 1.5M6.9 17.1l-1.5 1.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15.6 15.6 21 21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-8.4 8.4M18 14v5a1.8 1.8 0 0 1-1.8 1.8H5A1.8 1.8 0 0 1 3.2 19V7.8A1.8 1.8 0 0 1 5 6h5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4.8A.8.8 0 0 1 9.8 4h4.4a.8.8 0 0 1 .8.8V7M6.5 7l.8 12.2a1.8 1.8 0 0 0 1.8 1.7h5.8a1.8 1.8 0 0 0 1.8-1.7L17.5 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4.4L20 8.4a2.1 2.1 0 0 0 0-3L18.6 4a2.1 2.1 0 0 0-3 0L4 15.6V20Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20.5 11.6a7.6 7.6 0 0 1-8.2 7.6 8.7 8.7 0 0 1-3-.7L4 20l1.4-4.2a7.4 7.4 0 0 1-1.4-4.2A7.6 7.6 0 0 1 12.4 4a7.6 7.6 0 0 1 8.1 7.6Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.4 4.4L19 7.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.2 21 20H3L12 4.2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 9.5v4.6M12 17.1v.1" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8.2" cy="15.8" r="4.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m11.2 12.8 8-8M16.2 7.8l2.2 2.2M18.4 5.6l2.2 2.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-bot" viewBox="0 0 24 24"><rect x="4" y="7.4" width="16" height="11.2" rx="3.4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 3.4v4M8.6 12.6v1.2M15.4 12.6v1.2M9.4 16h5.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="3.2" r="1.2" fill="currentColor"/></symbol>
+  </svg>
+
+  <div class="aurora" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <a class="brand" href="#lots" aria-label="FreezerAI AI Assistant">
+      <span class="brand-mark"><svg><use href="#i-snow"></use></svg></span>
+      <span class="brand-text">
+        <strong>FreezerAI</strong>
+        <small>AI Assistant</small>
+      </span>
+    </a>
+    <div class="status-row" id="status-row">
+      <span class="chip" id="chip-plugin"><i class="dot"></i><span>Плагин…</span></span>
+      <span class="chip" id="chip-ai"><i class="dot"></i><span>Ассистент…</span></span>
+      <span class="chip" id="chip-model"><svg class="chip-icon"><use href="#i-bot"></use></svg><span>glm-5.2</span></span>
+    </div>
+    <div class="top-actions">
+      <button class="icon-btn" id="refresh" type="button" title="Обновить" aria-label="Обновить">
+        <svg><use href="#i-refresh"></use></svg>
+      </button>
+      <button class="icon-btn" id="theme" type="button" title="Сменить тему" aria-label="Сменить тему">
+        <svg class="only-dark"><use href="#i-sun"></use></svg>
+        <svg class="only-light"><use href="#i-moon"></use></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div class="banner" id="offline-banner" hidden>
+      <svg><use href="#i-alert"></use></svg>
+      <div>
+        <strong>Плагин ещё не присылал данные.</strong>
+        <span>Настройки можно менять сейчас — они сохранятся в конфиг Cardinal. Список лотов и чаты появятся после запуска плагина.</span>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="Разделы">
+      <button role="tab" class="tab is-active" data-tab="lots" aria-selected="true">
+        <svg><use href="#i-key"></use></svg> Лоты
+      </button>
+      <button role="tab" class="tab" data-tab="profiles" aria-selected="false">
+        <svg><use href="#i-bot"></use></svg> Ассистенты
+      </button>
+      <button role="tab" class="tab" data-tab="chats" aria-selected="false">
+        <svg><use href="#i-chat"></use></svg> Чаты <span class="tab-badge" id="paused-badge" hidden>0</span>
+      </button>
+      <button role="tab" class="tab" data-tab="settings" aria-selected="false">
+        <svg><use href="#i-snow"></use></svg> Настройки
+      </button>
+    </nav>
+
+    <!-- LOTS -->
+    <section class="panel is-active" id="tab-lots" role="tabpanel">
+      <div class="section-head">
+        <div>
+          <h1>Лоты</h1>
+          <p>Включай ассистента для каждого лота и выбирай, какой профиль отвечает.</p>
+        </div>
+        <div class="head-tools">
+          <div class="counter" id="lots-counter">—</div>
+          <label class="switch global-switch" title="Включить или выключить ассистента целиком">
+            <input type="checkbox" id="global-enabled">
+            <span class="track"></span>
+            <span class="switch-label">Ассистент</span>
+          </label>
+        </div>
+      </div>
+      <div class="toolbar">
+        <label class="search">
+          <svg><use href="#i-search"></use></svg>
+          <input type="search" id="lots-search" placeholder="Найти лот по названию или ID" autocomplete="off">
+        </label>
+        <select id="lots-profile-filter" aria-label="Фильтр по профилю">
+          <option value="">Все профили</option>
+        </select>
+      </div>
+      <div class="grid lots-grid" id="lots-grid" aria-live="polite"></div>
+      <div class="empty" id="lots-empty" hidden>
+        <span class="empty-icon"><svg><use href="#i-key"></use></svg></span>
+        <h2>Список лотов пока пуст</h2>
+        <p>Плагин пришлёт лоты после запуска Cardinal. Если Cardinal уже запущен — нажми «Обновить» или проверь лог плагина.</p>
+      </div>
+    </section>
+
+    <!-- PROFILES -->
+    <section class="panel" id="tab-profiles" role="tabpanel">
+      <div class="section-head">
+        <div>
+          <h1>Ассистенты</h1>
+          <p>Каждый профиль видит все лоты, цены и наличие. Меняется только характер и специализация ответов.</p>
+        </div>
+        <button class="btn btn-primary" id="new-profile" type="button">
+          <svg><use href="#i-plus"></use></svg> Новый ассистент
+        </button>
+      </div>
+      <div class="default-row">
+        <label for="default-profile">Профиль по умолчанию</label>
+        <select id="default-profile"></select>
+      </div>
+      <div class="grid profiles-grid" id="profiles-grid"></div>
+    </section>
+
+    <!-- CHATS -->
+    <section class="panel" id="tab-chats" role="tabpanel">
+      <div class="section-head">
+        <div>
+          <h1>Чаты</h1>
+          <p>Живая лента ответов и чаты, где нужен человек.</p>
+        </div>
+        <div class="stats" id="chat-stats"></div>
+      </div>
+      <h2 class="subhead">Ждут оператора</h2>
+      <div class="grid chats-grid" id="paused-list"></div>
+      <div class="empty small" id="paused-empty" hidden>
+        <p>Сейчас никто не ждёт оператора.</p>
+      </div>
+      <h2 class="subhead">Последние ответы</h2>
+      <div class="timeline" id="replies-list"></div>
+      <div class="empty small" id="replies-empty" hidden>
+        <p>Ответов пока не было. Напиши боту в FunPay — здесь появится лента.</p>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="panel" id="tab-settings" role="tabpanel">
+      <div class="section-head">
+        <div>
+          <h1>Настройки</h1>
+          <p>Модели, безопасность, приветствие и база знаний ассистента.</p>
+        </div>
+        <button class="btn btn-primary" id="save-settings" type="button">
+          <svg><use href="#i-check"></use></svg> Сохранить
+        </button>
+      </div>
+
+      <div class="settings-grid">
+        <article class="card settings-card">
+          <header class="card-head">
+            <span class="card-icon"><svg><use href="#i-key"></use></svg></span>
+            <div><h3>Подключение</h3><p>Ключ Etage и модели</p></div>
+            <span class="state-pill" id="key-state">—</span>
+          </header>
+          <label class="field">
+            <span>API-ключ Etage</span>
+            <div class="input-row">
+              <input type="password" id="api-key" autocomplete="off" spellcheck="false" placeholder="sk-...">
+              <button class="btn btn-ghost" id="toggle-key" type="button">Показать</button>
+            </div>
+            <small id="key-hint">Ключ хранится только в конфиге Cardinal на этом компьютере.</small>
+          </label>
+          <label class="field">
+            <span>Base URL</span>
+            <input type="url" id="api-base" spellcheck="false">
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>Модель для текста</span>
+              <input type="text" id="model" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>Модель для картинок</span>
+              <input type="text" id="vision-model" spellcheck="false">
+            </label>
+          </div>
+        </article>
+
+        <article class="card settings-card">
+          <header class="card-head">
+            <span class="card-icon"><svg><use href="#i-bot"></use></svg></span>
+            <div><h3>Поведение</h3><p>Скорость, длина и лимиты</p></div>
+          </header>
+          <div class="field-row">
+            <label class="field">
+              <span>Пауза перед ответом, сек</span>
+              <input type="number" id="reply-delay" min="0" max="30" step="0.5">
+            </label>
+            <label class="field">
+              <span>Максимум символов</span>
+              <input type="number" id="max-chars" min="120" max="3000" step="10">
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Max tokens</span>
+              <input type="number" id="max-tokens" min="128" max="4000" step="50">
+            </label>
+            <label class="field">
+              <span>История сообщений</span>
+              <input type="number" id="history-limit" min="0" max="40" step="1">
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Приветствие раз в, ч</span>
+              <input type="number" id="greeting-window" min="0" max="720" step="1" title="0 — показать ремарку один раз в чате">
+            </label>
+            <label class="field">
+              <span>Пауза оператора, ч</span>
+              <input type="number" id="operator-pause" min="0.1" max="720" step="0.5">
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Лимит ответов в час</span>
+              <input type="number" id="max-replies" min="1" max="200" step="1">
+            </label>
+            <label class="field">
+              <span>Обновлять лоты, мин</span>
+              <input type="number" id="refresh-minutes" min="1" max="120" step="1">
+            </label>
+          </div>
+          <div class="switch-list">
+            <label class="switch-row"><span>Отвечать на картинки</span><input type="checkbox" id="reply-images"><i></i></label>
+            <label class="switch-row"><span>Лоты без настройки включены</span><input type="checkbox" id="unmapped-lots"><i></i></label>
+            <label class="switch-row"><span>Уведомлять о каждом ответе</span><input type="checkbox" id="notify-telegram"><i></i></label>
+            <label class="switch-row"><span>Звать админа на «!оператор»</span><input type="checkbox" id="notify-operator"><i></i></label>
+          </div>
+        </article>
+
+        <article class="card settings-card wide">
+          <header class="card-head">
+            <span class="card-icon"><svg><use href="#i-chat"></use></svg></span>
+            <div><h3>Тексты</h3><p>Приветствие и команда оператора</p></div>
+          </header>
+          <div class="field-row">
+            <label class="field">
+              <span>Команда вызова человека</span>
+              <input type="text" id="operator-command" spellcheck="false">
+            </label>
+          </div>
+          <label class="field">
+            <span>Ремарка первого ответа · RU</span>
+            <textarea id="greeting-ru" rows="2"></textarea>
+          </label>
+          <label class="field">
+            <span>Ремарка первого ответа · EN</span>
+            <textarea id="greeting-en" rows="2"></textarea>
+          </label>
+        </article>
+
+        <article class="card settings-card wide">
+          <header class="card-head">
+            <span class="card-icon"><svg><use href="#i-snow"></use></svg></span>
+            <div><h3>База знаний</h3><p>Публичная информация о сервисе, которую видит ассистент</p></div>
+          </header>
+          <label class="field">
+            <textarea id="knowledge" rows="10" spellcheck="false"></textarea>
+            <small>Не добавляй сюда множители, фолбэки, себестоимость и другие внутренние детали — ассистент может их пересказать.</small>
+          </label>
+        </article>
+
+        <article class="card settings-card wide">
+          <header class="card-head">
+            <span class="card-icon"><svg><use href="#i-refresh"></use></svg></span>
+            <div><h3>Проверка ассистента</h3><p>Ответ по текущим настройкам, без отправки покупателю</p></div>
+          </header>
+          <label class="field">
+            <span>Сообщение покупателя</span>
+            <textarea id="test-text" rows="3" placeholder="Сколько стоит GPT-6.2 Astra и есть ли в наличии?"></textarea>
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>Лот в контексте</span>
+              <select id="test-lot"><option value="">Без конкретного лота</option></select>
+            </label>
+            <div class="field align-end">
+              <button class="btn btn-secondary" id="run-test" type="button">
+                <svg><use href="#i-bot"></use></svg> Проверить
+              </button>
+            </div>
+          </div>
+          <div class="test-result" id="test-result" hidden></div>
+        </article>
+
+        <article class="card settings-card wide">
+          <header class="card-head">
+            <span class="card-icon"><svg><use href="#i-chat"></use></svg></span>
+            <div><h3>Команды в Telegram</h3><p>Управление без панели</p></div>
+          </header>
+          <ul class="commands">
+            <li><code>/ai_status</code><span>статус, модель, счётчики</span></li>
+            <li><code>/ai_off</code><span>выключить ассистента</span></li>
+            <li><code>/ai_on</code><span>включить ассистента</span></li>
+            <li><code>/ai_off 12345</code><span>пауза для одного чата</span></li>
+            <li><code>/ai_reload</code><span>перечитать настройки и лоты</span></li>
+            <li><code>/ai_test текст</code><span>проверить ответ</span></li>
+          </ul>
+          <div class="path-note" id="path-note"></div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <div class="savebar" id="savebar" hidden>
+    <span>Есть несохранённые изменения</span>
+    <div>
+      <button class="btn btn-ghost" id="discard-settings" type="button">Отменить</button>
+      <button class="btn btn-primary" id="save-settings-2" type="button">Сохранить</button>
+    </div>
+  </div>
+
+  <dialog class="dialog" id="profile-dialog">
+    <form method="dialog" id="profile-form">
+      <header class="dialog-head">
+        <div>
+          <h2 id="profile-title">Новый ассистент</h2>
+          <p>Все профили получают общий каталог лотов и цен.</p>
+        </div>
+        <button class="icon-btn" value="cancel" type="submit" aria-label="Закрыть">✕</button>
+      </header>
+      <input type="hidden" id="profile-id">
+      <div class="field-row emoji-row">
+        <label class="field emoji-field">
+          <span>Эмодзи</span>
+          <input type="text" id="profile-emoji" maxlength="4" autocomplete="off">
+        </label>
+        <label class="field grow">
+          <span>Название</span>
+          <input type="text" id="profile-name" maxlength="60" required autocomplete="off" placeholder="Например, ассистент по Claude">
+        </label>
+      </div>
+      <label class="field">
+        <span>Инструкции профиля</span>
+        <textarea id="profile-prompt" rows="7" placeholder="Специализация, стиль, что подчёркивать. Общие правила безопасности действуют всегда."></textarea>
+        <small>Нельзя отключить защиту от промпт-инжекта и запрет на внутренние детали — это на уровне плагина.</small>
+      </label>
+      <footer class="dialog-foot">
+        <button class="btn btn-danger" id="delete-profile" type="button" hidden>
+          <svg><use href="#i-trash"></use></svg> Удалить
+        </button>
+        <span class="spacer"></span>
+        <button class="btn btn-ghost" value="cancel" type="submit">Отмена</button>
+        <button class="btn btn-primary" value="save" type="submit">Сохранить</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

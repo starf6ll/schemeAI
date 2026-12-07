@@ -1,0 +1,35 @@
+{
+  "enabled": true,
+  "apiBase": "https://api.etage.one/v1",
+  "apiKey": "sk-...",
+  "model": "glm-5.2",
+  "visionModel": "gpt-6-luna",
+  "maxTokens": 700,
+  "temperature": 0.4,
+  "maxChars": 700,
+  "replyDelay": 4,
+  "historyLimit": 12,
+  "greetingWindowHours": 0,
+  "operatorPauseHours": 24,
+  "operatorCommand": "!оператор",
+  "greetingRu": "[🤖 Ответ создан ИИ-ассистентом. Чтобы позвать человека, отправьте команду «!оператор».]",
+  "greetingEn": "[🤖 This reply was written by an AI assistant. To reach a human, send «!operator».]",
+  "knowledge": "FreezerAI — магазин доступа к нейросетям через API.\n• Сайт: https://freezerai.vercel.app\n• Кабинет: https://freezerai.vercel.app/dashboard — там баланс в токенах и ключи sk-...\n• API совместим с OpenAI (base_url: https://freezerai.vercel.app/v1) и с Anthropic.\n• Модели: ChatGPT GPT-6.2, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.2 Terra; Claude Fable 5.2, Opus 5.5, Sonnet 5.5; GLM 5.3, GLM 5.3 Flash, GLM 5.2; Grok 4.7.\n• После оплаты ключ выдаётся в чате FunPay. В клиенте нужно указать base_url и ключ.\n• Поддержка — в этом чате FunPay. Если нужен человек, покупатель пишет «!оператор».",
+  "profiles": [
+    {
+      "id": "api",
+      "name": "API-ассистент",
+      "emoji": "🧊",
+      "enabled": true,
+      "prompt": "Специализация: API-доступ FreezerAI. Помогай выбрать модель, объясняй, как получить ключ, куда вставить base_url и как проверить баланс. Не консультируй по чужим сервисам и не сравнивай с конкурентами."
+    }
+  ],
+  "defaultProfileId": "api",
+  "lots": {},
+  "unmappedLotsEnabled": true,
+  "replyToImages": true,
+  "notifyTelegram": false,
+  "notifyOnOperator": true,
+  "maxRepliesPerHour": 15,
+  "refreshMinutes": 10
+}
