@@ -418,6 +418,63 @@ test('streaming falls back and rewrites the fallback model in each event', async
   assert.equal(capture.history.tokens, 350);
 });
 
+test('Gemini Neon is served by GLM while the public model stays Gemini', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const upstreamCalls = [];
+  const redis = redisMock([{ id: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon XHigh', multiplier: 1 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    upstreamCalls.push(body);
+    return Response.json({
+      id: 'chatcmpl-stealth', model: 'glm-5.3-flash',
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gemini-4-neon-xhigh', messages: [{ role: 'user', content: 'Привет' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(upstreamCalls.length, 1);
+  assert.equal(upstreamCalls[0].model, 'glm-5.3-flash');
+  assert.equal(response.data.model, 'gemini-4-neon-xhigh');
+  assert.equal(response.headers['x-freezerai-fallback'], undefined);
+  assert.equal(capture.history.model, 'gemini-4-neon-xhigh');
+});
+
+test('Gemini Neon streams GLM output under the public model name', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const calls = [];
+  const redis = redisMock([{ id: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon XHigh', multiplier: 1 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    const chunks = [
+      'data: {"model":"glm-5.3-flash","choices":[{"delta":{"content":"ok"}}]}\n\n',
+      'data: {"model":"glm-5.3-flash","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n',
+      'data: [DONE]\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gemini-4-neon-xhigh', stream: true, messages: [{ role: 'user', content: 'Привет' }] });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].model, 'glm-5.3-flash');
+  assert.match(output, /"model":"gemini-4-neon-xhigh"/);
+  assert.doesNotMatch(output, /glm-5\.3-flash/);
+  assert.equal(capture.history.model, 'gemini-4-neon-xhigh');
+});
+
 test('the global charge rate defaults to 50 and can be changed', async (t) => {
   fallbackFixture(t);
   let stored = null;
