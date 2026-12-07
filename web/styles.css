@@ -18,6 +18,8 @@
   --text: #edf5fd; --muted: #aec1d9; --line: #304663; --field-edge: #687e9d;
   --action: #b7dcfb; --on-action: #10233b; --link: #b9dfff; --focus: #a7d7fc;
   --warm: #ffda95; --error: #ffb6b1;
+  --notice-fill: #34211f; --notice-line: #6f3b39; --notice-strong: #ffd9d4; --notice-soft: #dcb6b1;
+  --notice-action: #f0d2ce; --notice-on-action: #3b1d1f;
   --ripple: rgb(230 245 255 / 27%); --ripple-strong: rgb(13 37 63 / 24%);
   --gap: 24px; --edge: 24px; --panel: 24px; --radius: 16px; --control-radius: 12px; --control: 44px;
   --scroll-thumb: #5a7393;
@@ -36,6 +38,8 @@
   --text: #122741; --muted: #415a76; --line: #c0d3e8; --field-edge: #708ca7;
   --action: #174979; --on-action: #f7fbff; --link: #164a7e; --focus: #235d91;
   --warm: #825416; --error: #922b2c; --ripple: rgb(17 58 97 / 23%); --ripple-strong: rgb(237 248 255 / 32%);
+  --notice-fill: #fbeeec; --notice-line: #e3bfbb; --notice-strong: #702527; --notice-soft: #955051;
+  --notice-action: #7a2d2f; --notice-on-action: #fff7f6;
   --scroll-thumb: #7692b0;
 }
 @supports not (scrollbar-color: red blue) {
@@ -214,6 +218,26 @@ pre { font-size: .875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .balance-panel p { margin-top: 8px; font-size: .875rem; }
 .account-key h2 { margin-bottom: 8px; }
 .account-actions { margin-top: var(--gap); display: flex; flex-wrap: wrap; gap: 8px; }
+.order-notice { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px 24px; margin-bottom: var(--gap); padding: 20px var(--panel); background: var(--notice-fill); border: 1px solid var(--notice-line); border-radius: var(--radius); min-width: 0; }
+.notice-copy { min-width: 0; }
+.notice-copy strong { display: block; color: var(--notice-strong); font-size: 1.0625rem; line-height: 1.35; }
+.notice-copy p { margin: 6px 0 0; color: var(--notice-soft); font-size: .9375rem; line-height: 1.5; max-width: 64ch; overflow-wrap: anywhere; }
+.notice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.notice-actions .notice-open { background: var(--notice-action); color: var(--notice-on-action); border: 1px solid transparent; }
+.notice-actions .notice-open:hover { filter: brightness(1.05); }
+.notice-ack { min-height: var(--control); padding: 0 16px; color: var(--notice-soft); background: transparent; border: 1px solid var(--notice-line); border-radius: var(--control-radius); font: inherit; font-weight: 700; cursor: pointer; }
+.notice-ack:hover { color: var(--notice-strong); border-color: var(--notice-soft); }
+.notice-ack:disabled { opacity: .6; cursor: default; }
+.admin-panel { padding: var(--panel); background: var(--surface); border-radius: var(--radius); min-width: 0; }
+.admin-panel form { display: grid; gap: 8px; }
+.admin-panel label { display: block; margin-top: 8px; font-weight: 700; }
+.admin-panel input, .admin-panel textarea { width: 100%; min-width: 0; padding: 12px; color: var(--text); background: var(--sky); border: 1px solid var(--field-edge); border-radius: var(--control-radius); font: inherit; }
+.admin-panel textarea { min-height: 168px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .875rem; line-height: 1.6; }
+.admin-panel input:focus-visible, .admin-panel textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.admin-panel .notice { margin: 0; color: var(--muted); font-size: .875rem; }
+.admin-submit { margin-top: 8px; }
+.admin-result:not(:empty) { display: grid; gap: 4px; margin-top: 4px; font-size: .875rem; }
+.admin-result:not(:empty) strong { color: var(--text); }
 .history { margin-top: var(--gap); padding: var(--panel); background: var(--surface); border-radius: var(--radius); min-width: 0; }
 .history-table { margin-top: 12px; }
 .history-head, .history-row { display: grid; grid-template-columns: 168px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-width: 0; }
@@ -251,6 +275,8 @@ pre { font-size: .875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   .hero h1 { font-size: 2.25rem; }
   .hero-art { aspect-ratio: 2 / 1; background-position: center 64%; }
   .endpoint-panel, .faq, .account-layout, .reference { grid-template-columns: 1fr; }
+  .order-notice { grid-template-columns: 1fr; }
+  .notice-actions { justify-content: flex-start; }
   .reference-nav { position: static; display: flex; flex-wrap: wrap; gap: 4px; }
   .reference-nav h2 { flex-basis: 100%; }
   .reference-nav a { background: var(--raised); }

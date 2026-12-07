@@ -6,6 +6,12 @@ five stars, every FreezerAI key delivered in that order receives a bonus equal
 to 10% of that key's balance at delivery time, divided by the number of keys in
 the order (10 keys -> 1% of each key's initial balance).
 
+It also asks buyers to confirm delivered orders: when a delivery is captured or
+a paid order is found on startup, every key in the order receives a dashboard
+notice with a link to that FunPay order. The notice is removed automatically
+when FunPay reports the order as closed and can also be acknowledged in the
+dashboard after confirmation.
+
 It does not modify FunPay Cardinal core files. Copy this file to the Cardinal
 `plugins/` directory and create `storage/plugins/freezerai_review_bonus.json`
 with the same `adminSecret` as the server's `ADMIN_CREDIT_SECRET`.
@@ -32,10 +38,12 @@ if TYPE_CHECKING:
     from cardinal import Cardinal
 
 NAME = "FreezerAI Review Bonus"
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 DESCRIPTION = (
     "Начисляет 10% от начального баланса ключей за отзыв 5 звёзд. "
-    "Бонус делится поровну между всеми ключами заказа. Ядро Cardinal не изменяется."
+    "Бонус делится поровну между всеми ключами заказа. "
+    "Создаёт в кабинете напоминание подтвердить заказ на FunPay и убирает его "
+    "после подтверждения. Ядро Cardinal не изменяется."
 )
 CREDITS = "FreezerAI"
 UUID = "8f3c2a1e-6b7d-4c9a-9e2f-1a2b3c4d5e6f"
@@ -57,6 +65,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "dryRun": False,
     "notifyTelegram": True,
     "notifyBuyer": True,
+    "notifyOrders": True,
     "buyerMessage": "🎁 Бонус за хороший отзыв начислен!",
     "minBonusTokens": 1,
 }
@@ -159,6 +168,7 @@ def _load_config() -> None:
     _config["dryRun"] = bool(_config.get("dryRun", False))
     _config["notifyTelegram"] = bool(_config.get("notifyTelegram", True))
     _config["notifyBuyer"] = bool(_config.get("notifyBuyer", True))
+    _config["notifyOrders"] = bool(_config.get("notifyOrders", True))
     _config["buyerMessage"] = str(
         _config.get("buyerMessage") or DEFAULT_CONFIG["buyerMessage"]
     ).strip() or DEFAULT_CONFIG["buyerMessage"]
@@ -340,6 +350,201 @@ def _credit_key(api_key: str, tokens: int, order_id: str) -> tuple[int, dict[str
     )
 
 
+def _order_status_name(order: Any) -> str:
+    status = getattr(order, "status", None)
+    return str(getattr(status, "name", status) or "").upper()
+
+
+def _attach_notice(order: Any, keys: list[str], *, retries: int = 3) -> bool:
+    """Create a confirmation notice for every key delivered in the order."""
+    order_id = str(getattr(order, "id", "") or "")
+    secret = str(_config.get("adminSecret") or "")
+    if (
+        not _config.get("notifyOrders", True)
+        or _config.get("dryRun")
+        or not order_id
+        or not keys
+        or not secret
+    ):
+        return False
+
+    payload = {
+        "keys": list(keys),
+        "orderId": order_id,
+        "orderUrl": f"https://funpay.com/orders/{order_id}/",
+        "source": "plugin",
+    }
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            status, body = _request_json(
+                "POST",
+                f"{_config['apiBase']}/api/admin/notices",
+                payload,
+                headers={"x-admin-secret": secret},
+            )
+        except Exception:
+            status, body = 0, {}
+            logger.debug("%s Не удалось создать уведомление по заказу #%s.",
+                         LOGGER_PREFIX, order_id, exc_info=True)
+        if status == 200 and body.get("ok") is True:
+            with _lock:
+                record = _data["orders"].get(order_id)
+                if record is not None:
+                    record["noticeActive"] = True
+                    record["noticeCreatedAt"] = int(time.time())
+                    _save_data()
+            logger.info(
+                "%s Заказ #%s: напоминание о подтверждении создано для %s ключ(ей).",
+                LOGGER_PREFIX, order_id, int(body.get("attached") or len(keys)),
+            )
+            return True
+        logger.warning(
+            "%s Заказ #%s: не удалось создать напоминание (попытка %s/%s, HTTP %s).",
+            LOGGER_PREFIX, order_id, attempt, retries, status,
+        )
+        if attempt < retries:
+            time.sleep(min(30, 5 * attempt))
+    return False
+
+
+def _attach_notice_async(order: Any, keys: list[str]) -> None:
+    if not keys:
+        return
+    threading.Thread(target=_attach_notice, args=(order, list(keys)), daemon=True).start()
+
+
+def _remove_notice(order_id: str, *, retries: int = 3) -> bool:
+    """Remove order notices after FunPay reports the order as confirmed."""
+    secret = str(_config.get("adminSecret") or "")
+    if not _config.get("notifyOrders", True) or not order_id or not secret:
+        return False
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            status, body = _request_json(
+                "POST",
+                f"{_config['apiBase']}/api/admin/notices/remove",
+                {"orderId": order_id},
+                headers={"x-admin-secret": secret},
+            )
+        except Exception:
+            status, body = 0, {}
+            logger.debug("%s Не удалось удалить уведомление по заказу #%s.",
+                         LOGGER_PREFIX, order_id, exc_info=True)
+        if status == 200 and body.get("ok") is True:
+            with _lock:
+                record = _data["orders"].get(order_id)
+                if record is not None:
+                    record["noticeActive"] = False
+                    record["noticeRemovedAt"] = int(time.time())
+                    _save_data()
+            logger.info("%s Заказ #%s: напоминание удалено (заказ подтверждён).",
+                        LOGGER_PREFIX, order_id)
+            return True
+        logger.warning(
+            "%s Заказ #%s: не удалось удалить напоминание (попытка %s/%s, HTTP %s).",
+            LOGGER_PREFIX, order_id, attempt, retries, status,
+        )
+        if attempt < retries:
+            time.sleep(min(30, 5 * attempt))
+    return False
+
+
+def _remove_notice_async(order_id: str) -> None:
+    threading.Thread(target=_remove_notice, args=(order_id,), daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# Order confirmation notices
+# ---------------------------------------------------------------------------
+
+_backfill_lock = threading.Lock()
+
+
+def _paid_orders(c: Cardinal) -> list[Any]:
+    """Return orders that are paid but not confirmed yet."""
+    try:
+        result = c.account.get_sales(
+            include_paid=True,
+            include_closed=False,
+            include_refunded=False,
+        )
+    except Exception:
+        logger.warning("%s Не удалось получить список ожидающих заказов.", LOGGER_PREFIX)
+        logger.debug("TRACEBACK", exc_info=True)
+        return []
+    if isinstance(result, tuple):
+        for item in result:
+            if isinstance(item, list):
+                return item
+    return []
+
+
+def _backfill_notices(c: Cardinal) -> None:
+    """Cover paid orders that existed before this plugin version was installed."""
+    if not _config.get("notifyOrders", True) or _config.get("dryRun"):
+        return
+    if not _backfill_lock.acquire(blocking=False):
+        return
+    try:
+        # Let the account finish its first refresh after a restart.
+        time.sleep(5)
+        orders = _paid_orders(c)
+        created = 0
+        for order in orders:
+            order_id = str(getattr(order, "id", "") or "")
+            if not order_id or _order_status_name(order) == "CLOSED":
+                continue
+            with _lock:
+                record = _data["orders"].get(order_id)
+            if record is None:
+                record = _recover_record(c, order)
+            if record is None:
+                continue
+            keys = [entry.get("apiKey") for entry in record.get("keys", []) if entry.get("apiKey")]
+            if not keys:
+                continue
+            if _attach_notice(order, keys):
+                created += 1
+
+        # If the order was closed while the plugin was offline, drop its notice.
+        with _lock:
+            tracked = [(order_id, dict(record)) for order_id, record in _data["orders"].items()
+                       if record.get("noticeActive")]
+        for order_id, _record in tracked:
+            try:
+                order = c.account.get_order(order_id)
+            except Exception:
+                continue
+            if order is not None and _order_status_name(order) in {"CLOSED", "REFUNDED", "PARTIALLY_REFUNDED"}:
+                _remove_notice(order_id)
+
+        logger.info(
+            "%s Проверка ожидающих заказов завершена: просмотрено %s, напоминаний создано %s.",
+            LOGGER_PREFIX, len(orders), created,
+        )
+    except Exception:
+        logger.warning("%s Ошибка при создании напоминаний для старых заказов.", LOGGER_PREFIX)
+        logger.debug("TRACEBACK", exc_info=True)
+    finally:
+        _backfill_lock.release()
+
+
+def start_backfill(c: Cardinal, *args: Any) -> None:
+    threading.Thread(target=_backfill_notices, args=(c,), daemon=True).start()
+
+
+def order_status_handler(c: Cardinal, e: Any, *args: Any) -> None:
+    """Remove the dashboard reminder as soon as the buyer confirms the order."""
+    if not _config.get("notifyOrders", True):
+        return
+    order = getattr(e, "order", None)
+    if order is None:
+        return
+    order_id = str(getattr(order, "id", "") or "")
+    if order_id and _order_status_name(order) in {"CLOSED", "REFUNDED", "PARTIALLY_REFUNDED"}:
+        _remove_notice_async(order_id)
+
+
 # ---------------------------------------------------------------------------
 # Order capture and review processing
 # ---------------------------------------------------------------------------
@@ -400,8 +605,11 @@ def capture_delivery(c: Cardinal, e: Any, *args: Any) -> None:
         return
 
     with _lock:
-        if order_id in _data["orders"] and _data["orders"][order_id].get("keys"):
-            return
+        existing = _data["orders"].get(order_id)
+    if existing is not None and existing.get("keys"):
+        if not existing.get("noticeActive"):
+            _attach_notice_async(order, [entry.get("apiKey") for entry in existing["keys"] if entry.get("apiKey")])
+        return
 
     keys = extract_keys(getattr(e, "delivery_text", "") or "")
     if not keys:
@@ -419,6 +627,7 @@ def capture_delivery(c: Cardinal, e: Any, *args: Any) -> None:
         LOGGER_PREFIX, order_id, len(record["keys"]),
         ", ".join(str(entry["initialBalance"]) for entry in record["keys"]),
     )
+    _attach_notice_async(order, keys)
 
 
 def _is_seller_message(c: Cardinal, message: Any) -> bool:
@@ -921,9 +1130,15 @@ def pre_init(c: Cardinal, *args: Any) -> None:
         LOGGER_PREFIX, VERSION, _config["apiBase"], _config["bonusPercent"],
         len(_data["orders"]), "dry-run" if _config.get("dryRun") else "live",
     )
+    logger.info(
+        "%s Напоминания о подтверждении заказов: %s.",
+        LOGGER_PREFIX, "включены" if _config.get("notifyOrders", True) else "выключены",
+    )
 
 
 BIND_TO_PRE_INIT = [pre_init]
+BIND_TO_POST_START = [start_backfill]
 BIND_TO_POST_DELIVERY = [capture_delivery]
+BIND_TO_ORDER_STATUS_CHANGED = [order_status_handler]
 BIND_TO_NEW_MESSAGE = [review_handler]
 BIND_TO_LAST_CHAT_MESSAGE_CHANGED = [review_handler]

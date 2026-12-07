@@ -7,6 +7,7 @@
   "dryRun": false,
   "notifyTelegram": true,
   "notifyBuyer": true,
+  "notifyOrders": true,
   "buyerMessage": "🎁 Бонус за хороший отзыв начислен!",
   "minBonusTokens": 1
 }

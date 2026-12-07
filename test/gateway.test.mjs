@@ -182,6 +182,7 @@ test('streaming responses are billed before [DONE] is forwarded', async (t) => {
         if (command[1] === 'catalog:models') return { result: JSON.stringify([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }]) };
         if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
         if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
+        if (command[1] === 'notice:sk-Fixture') return { result: null };
         throw Error(`Unexpected Redis key ${command[1]}`);
       }
       return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
@@ -261,6 +262,7 @@ test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t)
         if (command[1] === 'catalog:models') return { result: JSON.stringify([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }]) };
         if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
         if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
+        if (command[1] === 'notice:sk-Fixture') return { result: null };
         throw Error(`Unexpected Redis key ${command[1]}`);
       }
       return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
@@ -470,6 +472,7 @@ test('blocking a key disables dashboard and API access until it is unblocked', a
         if (command[1] === 'config:charge-rate') return { result: null };
         if (command[1] === 'key:sk-Fixture') return { result: record };
         if (command[1] === 'balance:sk-Fixture') return { result: '1000' };
+        if (command[1] === 'notice:sk-Fixture') return { result: null };
       }
       if (verb === 'set' && command[1] === 'key:sk-Fixture') {
         record = typeof command[2] === 'string' ? command[2] : JSON.stringify(command[2]);
@@ -827,6 +830,77 @@ test('admin key creation mints keys only with the admin secret', async (t) => {
     'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
   }, { millions: 0, count: 1 });
   assert.equal(badMillions.statusCode, 400);
+});
+
+test('admin notices and dashboard acknowledgement follow the key', async (t) => {
+  fallbackFixture(t);
+  process.env.ADMIN_CREDIT_SECRET = 'admin-fixture';
+  t.after(() => { delete process.env.ADMIN_CREDIT_SECRET; });
+  const store = new Map();
+  const sets = new Map();
+  store.set('key:sk-Notice', JSON.stringify({ status: 'active', createdAt: new Date().toISOString() }));
+  store.set('balance:sk-Notice', '1000');
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(new URL(url).hostname, 'redis.example');
+    const body = JSON.parse(init.body);
+    function answer(command) {
+      const verb = command[0].toLowerCase();
+      const key = command[1];
+      if (verb === 'get') return { result: store.has(key) ? store.get(key) : null };
+      if (verb === 'set') { store.set(key, command[2]); return { result: 'OK' }; }
+      if (verb === 'del') { store.delete(key); return { result: 1 }; }
+      if (verb === 'lrange') return { result: [] };
+      if (verb === 'sadd') {
+        if (!sets.has(key)) sets.set(key, new Set());
+        sets.get(key).add(command[2]);
+        return { result: 1 };
+      }
+      if (verb === 'srem') {
+        sets.get(key)?.delete(command[2]);
+        return { result: 1 };
+      }
+      if (verb === 'smembers') return { result: [...(sets.get(key) || [])] };
+      throw Error(`Unexpected Redis command ${verb} ${key}`);
+    }
+    return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+  });
+
+  const forbidden = await request('/api/admin/notices', 'POST', {
+    'x-admin-secret': 'wrong', 'content-type': 'application/json',
+  }, { keys: 'sk-Notice', order: 'A1B2C3D4' });
+  assert.equal(forbidden.statusCode, 403);
+  assert.equal(store.has('notice:sk-Notice'), false);
+
+  const attached = await request('/api/admin/notices', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { keys: 'sk-Notice\nsk-Missing', order: '#A1B2C3D4', source: 'plugin' });
+  assert.equal(attached.statusCode, 200);
+  assert.equal(attached.data.attached, 1);
+  assert.equal(attached.data.missing, 1);
+  assert.equal(attached.data.orderId, 'A1B2C3D4');
+
+  const account = await request('/v1/account', 'GET', { authorization: 'Bearer sk-Notice' });
+  assert.equal(account.statusCode, 200);
+  assert.equal(account.data.notices.length, 1);
+  assert.equal(account.data.notices[0].orderId, 'A1B2C3D4');
+  assert.equal(account.data.notices[0].orderUrl, 'https://funpay.com/orders/A1B2C3D4/');
+
+  const acked = await request('/v1/account/notices/ack', 'POST', {
+    authorization: 'Bearer sk-Notice', 'content-type': 'application/json',
+  }, { id: account.data.notices[0].id });
+  assert.equal(acked.statusCode, 200);
+  assert.equal(acked.data.removed, true);
+  assert.equal((await request('/v1/account', 'GET', { authorization: 'Bearer sk-Notice' })).data.notices.length, 0);
+
+  await request('/api/admin/notices', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { keys: 'sk-Notice', order: 'A1B2C3D4' });
+  const removed = await request('/api/admin/notices/remove', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { orderId: 'A1B2C3D4' });
+  assert.equal(removed.statusCode, 200);
+  assert.equal(removed.data.removed, 1);
+  assert.equal((await request('/v1/account', 'GET', { authorization: 'Bearer sk-Notice' })).data.notices.length, 0);
 });
 
 test('OpenAI tools are forwarded untouched for agentic clients', async (t) => {

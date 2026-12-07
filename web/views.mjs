@@ -76,9 +76,33 @@ export function loginForm(w) {
     <p class="notice" id="key-hint">${w.keyHint}</p><p class="form-error" role="status" id="auth-status" data-auth-status></p></form></section>`;
 }
 
+export function noticeSection(w, notice) {
+  const orderId = escape(notice.orderId);
+  const body = w.noticeBody.replace('{order}', orderId);
+  return `<section class="order-notice" data-notice-id="${escape(notice.id)}" aria-labelledby="notice-${escape(notice.id)}">
+    <div class="notice-copy"><strong id="notice-${escape(notice.id)}">${w.noticeTitle}</strong><p>${body}</p></div>
+    <div class="notice-actions"><a class="button notice-open" data-ripple href="${escape(notice.orderUrl)}" target="_blank" rel="noopener noreferrer">${w.noticeOpen}${icon('open_in_new')}</a><button type="button" class="notice-ack" data-ripple data-notice-ack="${escape(notice.id)}">${w.noticeConfirm}</button></div>
+  </section>`;
+}
+
+export function noticeSections(w, notices) {
+  return (Array.isArray(notices) ? notices : []).map((notice) => noticeSection(w, notice)).join('');
+}
+
+export function adminForm(w) {
+  return `<section class="admin-panel" aria-label="${w.admin}"><form data-admin method="post">
+    <label for="admin-secret">${w.adminSecret}</label><div class="key-field">${icon('key')}<input id="admin-secret" type="password" name="secret" required spellcheck="false" autocomplete="off" maxlength="200" placeholder="••••••••"></div>
+    <label for="admin-keys">${w.adminKeys}</label><textarea id="admin-keys" name="keys" rows="7" required spellcheck="false" placeholder="sk-…&#10;sk-…"></textarea><p class="notice">${w.adminKeysHint}</p>
+    <label for="admin-order">${w.adminOrder}</label><input id="admin-order" name="order" required spellcheck="false" maxlength="200" placeholder="${w.adminOrderHint}">
+    <div class="admin-submit"><button class="button primary" data-ripple type="submit">${w.adminAttach}${icon('arrow_forward')}</button></div>
+    <p class="form-error" role="status" data-admin-status></p><div class="admin-result" data-admin-result></div>
+  </form></section>`;
+}
+
 export function accountView(w, context, account, key) {
   const date = new Date(account.createdAt);
-  return `<div class="account-layout"><section class="balance-panel"><header><h2>${w.balance}</h2><button class="icon-button" type="button" data-ripple data-refresh aria-label="${w.refresh}">${icon('refresh')}</button></header><strong class="balance-number">${new Intl.NumberFormat(context.lang).format(account.balance)}</strong>${Number.isNaN(+date) ? '' : `<p>${w.created}: ${new Intl.DateTimeFormat(context.lang, { dateStyle: 'medium' }).format(date)}</p>`}</section>
+  const notices = noticeSections(w, account.notices);
+  return `<div data-notices>${notices}</div><div class="account-layout"><section class="balance-panel"><header><h2>${w.balance}</h2><button class="icon-button" type="button" data-ripple data-refresh aria-label="${w.refresh}">${icon('refresh')}</button></header><strong class="balance-number">${new Intl.NumberFormat(context.lang).format(account.balance)}</strong>${Number.isNaN(+date) ? '' : `<p>${w.created}: ${new Intl.DateTimeFormat(context.lang, { dateStyle: 'medium' }).format(date)}</p>`}</section>
     <section class="account-key"><h2>${w.apiKey}</h2><div class="endpoint-line"><input aria-label="${w.apiKey}" value="${escape(key)}" readonly type="password" data-account-key><button type="button" class="icon-button" data-ripple data-key-visibility aria-label="${w.showKey}">${icon('visibility')}</button>${copyButton(key, w, { compact: true })}</div></section>
     ${endpointPanel(w, context.base, context.mode, false)}
   </div><div class="account-actions"><a class="button quiet" data-ripple href="/docs">${icon('terminal')}${w.docs}</a><button type="button" class="button quiet sign-out" data-ripple data-sign-out>${icon('logout')}${w.signOut}</button></div>
@@ -89,6 +113,7 @@ export function accountView(w, context, account, key) {
 export const pages = {
   home, models: catalog, docs,
   dashboard: (w) => `${heading(w.dashboard, w.dashboardText)}<div data-session>${loginForm(w)}</div>`,
+  admin: (w) => `${heading(w.admin, w.adminText)}${adminForm(w)}`,
   privacy: (w) => heading(w.privacy, w.privacyText),
   '404': (w) => `${heading(w.notFound, w.notFoundText)}<a class="button primary" data-ripple href="/">${w.backHome}</a>`,
 };

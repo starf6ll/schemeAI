@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { getModels, findModel } from '../lib/catalog.js';
 import { chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory } from '../lib/auth.js';
+import { acknowledgeNotice, getNotices, normalizeOrderId, removeNoticesByOrder, setNotice } from '../lib/notices.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
 
 const jsonHeaders = {
@@ -20,6 +21,8 @@ function pathnameFrom(req) {
   if (path === '/api/telegram/webhook') return '/telegram/webhook';
   if (path === '/api/admin/credit') return '/admin/credit';
   if (path === '/api/admin/keys') return '/admin/keys';
+  if (path === '/api/admin/notices') return '/admin/notices';
+  if (path === '/api/admin/notices/remove') return '/admin/notices/remove';
   return path;
 }
 
@@ -97,6 +100,28 @@ function adminSecretMatches(provided) {
 
 function headerValue(value) {
   return Array.isArray(value) ? value[0] : value;
+}
+
+function adminForbidden(res, message = 'Admin access is forbidden.') {
+  return sendJson(res, 403, { error: { message, type: 'permission_error' } });
+}
+
+function adminRequestAllowed(req) {
+  const authorization = String(req.headers.authorization || '');
+  const provided = headerValue(req.headers['x-admin-secret']) || authorization.match(/^Bearer\s+(.+)$/i)?.[1];
+  return adminSecretMatches(provided);
+}
+
+function keyList(value) {
+  const text = Array.isArray(value) ? value.join('\n') : String(value || '');
+  const keys = text.split(/[\s,;]+/).map((key) => key.trim()).filter(Boolean);
+  return [...new Set(keys.filter((key) => /^sk-[A-Za-z0-9]{1,125}$/.test(key)))].slice(0, 500);
+}
+
+function orderFromBody(body) {
+  const raw = String(body?.orderId || body?.order || '').trim().replace(/^#/, '');
+  const fromUrl = String(body?.orderUrl || '').match(/funpay\.com\/orders\/([A-Za-z0-9]{1,40})/i)?.[1] || '';
+  return normalizeOrderId(raw || fromUrl);
 }
 
 async function accountFor(req, res, { requireBalance = false } = {}) {
@@ -749,7 +774,21 @@ async function handler(req, res) {
       createdAt: session.account.createdAt,
       status: session.account.status,
       history: await getUsageHistory(session.apiKey),
+      notices: await getNotices(session.apiKey),
     });
+  }
+
+  if (path === '/v1/account/notices/ack') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST.' } }, { allow: 'POST' });
+    const session = await accountFor(req, res);
+    if (!session) return;
+    try {
+      const body = await readJsonBody(req);
+      const removed = await acknowledgeNotice(session.apiKey, String(body.id || ''));
+      return sendJson(res, 200, { ok: true, removed });
+    } catch (error) {
+      return sendJson(res, 400, { error: { message: error.message, type: 'invalid_request_error' } });
+    }
   }
 
   if (path === '/admin/credit') {
@@ -807,6 +846,63 @@ async function handler(req, res) {
         tokenBalance: millions * 1_000_000,
         keys,
       });
+    } catch (error) {
+      return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
+    }
+  }
+
+  if (path === '/admin/notices') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST.' } }, { allow: 'POST' });
+    if (!adminRequestAllowed(req)) return adminForbidden(res, 'Admin notice access is forbidden.');
+    try {
+      const body = await readJsonBody(req);
+      const keys = keyList(body.keys ?? body.apiKeys ?? body.text ?? '');
+      const orderId = orderFromBody(body);
+      if (!keys.length) return sendJson(res, 400, { error: { message: 'At least one key is required.', type: 'invalid_request_error' } });
+      if (!orderId) return sendJson(res, 400, { error: { message: 'A FunPay order ID or URL is required.', type: 'invalid_request_error' } });
+      const checks = await Promise.all(keys.map(async (apiKey) => ({ apiKey, account: await getAccount(apiKey) })));
+      const attached = [];
+      const missing = [];
+      for (const { apiKey, account } of checks) {
+        if (!account) {
+          missing.push(apiKey);
+          continue;
+        }
+        await setNotice(apiKey, {
+          orderId,
+          createdBy: body.source === 'plugin' ? 'plugin' : 'admin',
+        });
+        attached.push(apiKey);
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        orderId,
+        orderUrl: `https://funpay.com/orders/${encodeURIComponent(orderId)}/`,
+        attached: attached.length,
+        missing: missing.length,
+        keys: attached,
+        missingKeys: missing,
+      });
+    } catch (error) {
+      return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
+    }
+  }
+
+  if (path === '/admin/notices/remove') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST.' } }, { allow: 'POST' });
+    if (!adminRequestAllowed(req)) return adminForbidden(res, 'Admin notice access is forbidden.');
+    try {
+      const body = await readJsonBody(req);
+      const orderId = orderFromBody(body);
+      if (orderId) {
+        return sendJson(res, 200, { ok: true, removed: await removeNoticesByOrder(orderId), orderId });
+      }
+      const keys = keyList(body.keys ?? body.apiKeys ?? body.text ?? '');
+      let removed = 0;
+      for (const apiKey of keys) {
+        if (await acknowledgeNotice(apiKey, '')) removed += 1;
+      }
+      return sendJson(res, 200, { ok: true, removed });
     } catch (error) {
       return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
     }

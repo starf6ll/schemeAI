@@ -384,5 +384,70 @@ class BonusTests(unittest.TestCase):
         self.assertFalse(plugin._data["orders"]["123"]["credited"])
 
 
+class NoticeTests(unittest.TestCase):
+    def setUp(self):
+        self.old_config = dict(plugin._config)
+        self.old_data = plugin._data
+        self.old_save = plugin._save_data
+        self.old_request = plugin._request_json
+        plugin._config = {
+            **plugin.DEFAULT_CONFIG,
+            "adminSecret": "test-secret",
+            "notifyOrders": True,
+            "dryRun": False,
+        }
+        plugin._save_data = lambda: None
+        self.calls = []
+
+    def tearDown(self):
+        plugin._config = self.old_config
+        plugin._data = self.old_data
+        plugin._save_data = self.old_save
+        plugin._request_json = self.old_request
+
+    def test_attach_notice_sends_order_and_keys(self):
+        keys = ["sk-" + "A" * 32, "sk-" + "B" * 32]
+        plugin._data = {"orders": {"A1B2C3D4": record_with_keys(keys)}}
+
+        def fake_request(method, url, payload=None, headers=None):
+            self.calls.append((method, url, payload, headers))
+            return 200, {"ok": True, "attached": len(keys)}
+
+        plugin._request_json = fake_request
+        order = FakeOrder(order_id="A1B2C3D4")
+
+        self.assertTrue(plugin._attach_notice(order, keys, retries=1))
+        self.assertEqual(len(self.calls), 1)
+        method, url, payload, headers = self.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertTrue(url.endswith("/api/admin/notices"))
+        self.assertEqual(payload["orderId"], "A1B2C3D4")
+        self.assertEqual(payload["keys"], keys)
+        self.assertEqual(headers["x-admin-secret"], "test-secret")
+        self.assertTrue(plugin._data["orders"]["A1B2C3D4"]["noticeActive"])
+
+    def test_closed_order_removes_notice_through_admin_route(self):
+        plugin._data = {"orders": {"A1B2C3D4": {**record_with_keys([]), "noticeActive": True}}}
+        calls = []
+
+        def fake_request(method, url, payload=None, headers=None):
+            calls.append((method, url, payload))
+            return 200, {"ok": True, "removed": 1}
+
+        plugin._request_json = fake_request
+        order = FakeOrder(order_id="A1B2C3D4")
+        order.status = types.SimpleNamespace(name="CLOSED")
+
+        self.assertTrue(plugin._remove_notice("A1B2C3D4", retries=1))
+        self.assertTrue(calls[0][1].endswith("/api/admin/notices/remove"))
+        self.assertEqual(calls[0][2], {"orderId": "A1B2C3D4"})
+        self.assertFalse(plugin._data["orders"]["A1B2C3D4"]["noticeActive"])
+
+    def test_notifications_can_be_disabled(self):
+        plugin._config["notifyOrders"] = False
+        order = FakeOrder(order_id="A1B2C3D4")
+        self.assertFalse(plugin._attach_notice(order, ["sk-" + "A" * 32], retries=1))
+
+
 if __name__ == "__main__":
     unittest.main()
