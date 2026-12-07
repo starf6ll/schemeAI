@@ -114,11 +114,11 @@ def tier_line_en(millions: float) -> str:
 
 
 def title_claude_ru(millions: float) -> str:
-    return f"❄️ {vol_ru(millions)} ТОКЕНОВ · Claude Fable 5.2 · Opus 5.5 · Sonnet 5.5 · 🔑 API-ключ · ⚡ Автовыдача · 🎁 +10%"
+    return f"❄️ {vol_ru(millions)} ТОКЕНОВ · Claude Fable 5.2 × Opus 5.5 × Sonnet 5.5 · 🔑 API-ключ · ⚡ Автовыдача за секунды · 🎁 +10%"
 
 
 def title_claude_en(millions: float) -> str:
-    return f"❄️ {vol_en(millions)} TOKENS · Claude Fable 5.2 · Opus 5.5 · Sonnet 5.5 · 🔑 API Key · ⚡ Instant · 🎁 +10%"
+    return f"❄️ {vol_en(millions)} TOKENS · Claude Fable 5.2 × Opus 5.5 × Sonnet 5.5 · 🔑 API Key · ⚡ Instant delivery · 🎁 +10%"
 
 
 def title_plain_ru(millions: float, models: str) -> str:
