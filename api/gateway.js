@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { getModels, findModel } from '../lib/catalog.js';
-import { chargeUsage, createApiKeys, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory } from '../lib/auth.js';
+import { chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory } from '../lib/auth.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
 
 const jsonHeaders = {
@@ -799,10 +799,7 @@ async function handler(req, res) {
       if (!Number.isSafeInteger(count) || count < 1 || count > 500) {
         return sendJson(res, 400, { error: { message: 'count must be an integer from 1 to 500.', type: 'invalid_request_error' } });
       }
-      const keys = [];
-      for (let remaining = count; remaining > 0; remaining -= 100) {
-        keys.push(...await createApiKeys({ millions, count: Math.min(100, remaining) }));
-      }
+      const keys = await createApiKeysBulk({ millions, count });
       return sendJson(res, 200, {
         ok: true,
         created: keys.length,
