@@ -448,6 +448,57 @@ class NoticeTests(unittest.TestCase):
         order = FakeOrder(order_id="A1B2C3D4")
         self.assertFalse(plugin._attach_notice(order, ["sk-" + "A" * 32], retries=1))
 
+    def test_notice_bot_command_attaches_keys(self):
+        calls = []
+        replies = []
+
+        def fake_request(method, url, payload=None, headers=None):
+            calls.append((method, url, payload, headers))
+            return 200, {"ok": True, "attached": 2, "missing": 1}
+
+        plugin._request_json = fake_request
+        original_reply = plugin._reply
+        plugin._reply = lambda c, chat_id, text: replies.append(text)
+        try:
+            keys = ["sk-" + "A" * 32, "sk-" + "B" * 32]
+            message = types.SimpleNamespace(
+                text="/notice A1B2C3D4\n" + "\n".join(keys),
+                chat=types.SimpleNamespace(id=7),
+            )
+            plugin._notice_command(object(), None, message)
+        finally:
+            plugin._reply = original_reply
+
+        self.assertEqual(len(calls), 1)
+        method, url, payload, headers = calls[0]
+        self.assertEqual(method, "POST")
+        self.assertTrue(url.endswith("/api/admin/notices"))
+        self.assertEqual(payload["orderId"], "A1B2C3D4")
+        self.assertEqual(payload["keys"], keys)
+        self.assertEqual(headers["x-admin-secret"], "test-secret")
+        self.assertIn("прикреплено к 2 ключ", replies[0])
+
+    def test_notice_bot_command_removes_by_order(self):
+        calls = []
+        replies = []
+        plugin._request_json = lambda method, url, payload=None, headers=None: (
+            calls.append((url, payload)) or (200, {"ok": True, "removed": 3})
+        )
+        original_reply = plugin._reply
+        plugin._reply = lambda c, chat_id, text: replies.append(text)
+        try:
+            message = types.SimpleNamespace(
+                text="/notice_off A1B2C3D4",
+                chat=types.SimpleNamespace(id=7),
+            )
+            plugin._notice_command(object(), None, message)
+        finally:
+            plugin._reply = original_reply
+
+        self.assertTrue(calls[0][0].endswith("/api/admin/notices/remove"))
+        self.assertEqual(calls[0][1], {"orderId": "A1B2C3D4"})
+        self.assertIn("снято напоминаний — 3", replies[0])
+
 
 if __name__ == "__main__":
     unittest.main()

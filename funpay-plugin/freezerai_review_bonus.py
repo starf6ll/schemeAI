@@ -1060,6 +1060,74 @@ def _is_authorized(tg: Any, message: Any) -> bool:
     return user_id in authorized
 
 
+_ORDER_URL_RE = re.compile(r"orders/([A-Za-z0-9]{1,40})", re.IGNORECASE)
+
+
+def _notice_command(c: Cardinal, tg: Any, message: Any) -> None:
+    """Attach or remove FunPay order confirmation notices from the bot."""
+    if not _is_authorized(tg, message):
+        logger.warning("%s Команда /notice отклонена: пользователь не авторизован.", LOGGER_PREFIX)
+        return
+
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    lines = (getattr(message, "text", "") or "").strip().splitlines()
+    head = (lines[0] if lines else "").split()
+    command = head[0].lower().lstrip("/") if head else ""
+    argument = " ".join(head[1:]).strip()
+    match = _ORDER_URL_RE.search(argument)
+    order_id = (match.group(1) if match else argument).lstrip("#").strip()
+    secret = str(_config.get("adminSecret") or "")
+    if not secret:
+        _reply(c, chat_id, "adminSecret не настроен — напоминания недоступны.")
+        return
+
+    if command == "notice_off":
+        if not order_id:
+            _reply(c, chat_id, "Формат: /notice_off A1B2C3D4")
+            return
+        try:
+            status, body = _request_json(
+                "POST",
+                f"{_config['apiBase']}/api/admin/notices/remove",
+                {"orderId": order_id},
+                headers={"x-admin-secret": secret},
+            )
+        except Exception:
+            status, body = 0, {}
+        if status == 200:
+            _reply(c, chat_id, f"Заказ #{order_id}: снято напоминаний — {int(body.get('removed') or 0)}.")
+        else:
+            _reply(c, chat_id, "Не удалось снять напоминание. Попробуй позже.")
+        return
+
+    keys = extract_keys("\n".join(lines[1:]))
+    if not order_id or not keys:
+        _reply(
+            c, chat_id,
+            "Формат: /notice НОМЕР_ЗАКАЗА, затем ключи по одному в строке.\n"
+            "Например:\n/notice A1B2C3D4\nsk-…",
+        )
+        return
+    try:
+        status, body = _request_json(
+            "POST",
+            f"{_config['apiBase']}/api/admin/notices",
+            {"keys": keys, "orderId": order_id, "source": "plugin"},
+            headers={"x-admin-secret": secret},
+        )
+    except Exception:
+        status, body = 0, {}
+    if status != 200:
+        _reply(c, chat_id, "Не удалось прикрепить напоминание. Проверь ключи и номер заказа.")
+        return
+    attached = int(body.get("attached") or 0)
+    missing = int(body.get("missing") or 0)
+    text = f"Заказ #{order_id}: напоминание прикреплено к {attached} ключ(ам)."
+    if missing:
+        text += f"\nНе найдены: {missing}."
+    _reply(c, chat_id, text + f"\nhttps://funpay.com/orders/{order_id}/")
+
+
 def _register_telegram(c: Cardinal) -> None:
     tg = getattr(c, "telegram", None)
     if tg is None:
@@ -1067,9 +1135,11 @@ def _register_telegram(c: Cardinal) -> None:
     try:
         c.add_telegram_commands(UUID, [
             ("bonus", "Начислить бонус за отзыв по номеру заказа", True),
+            ("notice", "Напоминание подтвердить заказ FunPay", True),
+            ("notice_off", "Снять напоминание по номеру заказа", True),
         ])
     except Exception:
-        logger.debug("%s Не удалось зарегистрировать команду /bonus.", LOGGER_PREFIX, exc_info=True)
+        logger.debug("%s Не удалось зарегистрировать команды плагина.", LOGGER_PREFIX, exc_info=True)
 
     def handler(message: Any) -> None:
         # The bot can receive messages from strangers who know its username.
@@ -1090,6 +1160,15 @@ def _register_telegram(c: Cardinal) -> None:
         tg.msg_handler(handler, func=lambda m: (getattr(m, "text", "") or "").strip().lower().startswith("/bonus"))
     except Exception:
         logger.warning("%s Не удалось подключить команду /bonus.", LOGGER_PREFIX)
+        logger.debug("TRACEBACK", exc_info=True)
+
+    def notice_handler(message: Any) -> None:
+        threading.Thread(target=_notice_command, args=(c, tg, message), daemon=True).start()
+
+    try:
+        tg.msg_handler(notice_handler, func=lambda m: (getattr(m, "text", "") or "").strip().lower().startswith("/notice"))
+    except Exception:
+        logger.warning("%s Не удалось подключить команды /notice.", LOGGER_PREFIX)
         logger.debug("TRACEBACK", exc_info=True)
 
 
