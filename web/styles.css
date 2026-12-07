@@ -223,11 +223,8 @@ pre { font-size: .875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .notice-copy strong { display: block; color: var(--notice-strong); font-size: 1.0625rem; line-height: 1.35; }
 .notice-copy p { margin: 6px 0 0; color: var(--notice-soft); font-size: .9375rem; line-height: 1.5; max-width: 64ch; overflow-wrap: anywhere; }
 .notice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.notice-actions .notice-open { background: var(--notice-action); color: var(--notice-on-action); border: 1px solid transparent; }
+.notice-actions .notice-open { flex: 1 1 auto; min-inline-size: 25rem; background: var(--notice-action); color: var(--notice-on-action); border: 1px solid transparent; }
 .notice-actions .notice-open:hover { filter: brightness(1.05); }
-.notice-ack { min-height: var(--control); padding: 0 16px; color: var(--notice-soft); background: transparent; border: 1px solid var(--notice-line); border-radius: var(--control-radius); font: inherit; font-weight: 700; cursor: pointer; }
-.notice-ack:hover { color: var(--notice-strong); border-color: var(--notice-soft); }
-.notice-ack:disabled { opacity: .6; cursor: default; }
 .history { margin-top: var(--gap); padding: var(--panel); background: var(--surface); border-radius: var(--radius); min-width: 0; }
 .history-table { margin-top: 12px; }
 .history-head, .history-row { display: grid; grid-template-columns: 168px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-width: 0; }
@@ -267,6 +264,9 @@ pre { font-size: .875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   .endpoint-panel, .faq, .account-layout, .reference { grid-template-columns: 1fr; }
   .order-notice { grid-template-columns: 1fr; }
   .notice-actions { justify-content: flex-start; }
+  .notice-actions .notice-open { min-inline-size: 0; }
+  [data-nav-page='docs'] .nav-label { display: none; }
+  .nav-label-short { display: inline; }
   .reference-nav { position: static; display: flex; flex-wrap: wrap; gap: 4px; }
   .reference-nav h2 { flex-basis: 100%; }
   .reference-nav a { background: var(--raised); }
@@ -284,9 +284,6 @@ pre { font-size: .875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 360px) {
   .brand { font-size: 1rem; }
   .preferences { gap: 4px; }
-  .language { grid-template-columns: repeat(2, 32px); }
-  [data-nav-page='docs'] .nav-label { display: none; }
-  .nav-label-short { display: inline; }
   .login-row { grid-template-columns: 1fr; }
   .login-row .primary { justify-self: start; }
   .sign-out { margin-left: 0; }

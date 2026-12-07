@@ -81,7 +81,7 @@ export function noticeSection(w, notice) {
   const body = w.noticeBody.replace('{order}', orderId);
   return `<section class="order-notice" data-notice-id="${escape(notice.id)}" aria-labelledby="notice-${escape(notice.id)}">
     <div class="notice-copy"><strong id="notice-${escape(notice.id)}">${w.noticeTitle}</strong><p>${body}</p></div>
-    <div class="notice-actions"><a class="button notice-open" data-ripple href="${escape(notice.orderUrl)}" target="_blank" rel="noopener noreferrer">${w.noticeOpen}${icon('open_in_new')}</a><button type="button" class="notice-ack" data-ripple data-notice-ack="${escape(notice.id)}">${w.noticeConfirm}</button></div>
+    <div class="notice-actions"><a class="button notice-open" data-ripple href="${escape(notice.orderUrl)}" target="_blank" rel="noopener noreferrer">${w.noticeOpen}${icon('open_in_new')}</a></div>
   </section>`;
 }
 

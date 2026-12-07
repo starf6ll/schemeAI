@@ -190,28 +190,6 @@ async function verifyKey(candidate, { isRefresh = false } = {}) {
   }
 }
 
-async function ackNotice(button) {
-  if (!key) return;
-  button.disabled = true;
-  try {
-    const response = await fetch('/v1/account/notices/ack', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ id: button.dataset.noticeAck }),
-      cache: 'no-store',
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!response.ok) throw Error('failed');
-    feedback(w().noticeConfirmed);
-    await verifyKey(key, { isRefresh: true });
-  } catch {
-    feedback(w().noticeFailed);
-  } finally {
-    button.disabled = false;
-  }
-}
-
-
 function feedback(message) {
   clearTimeout(feedbackTimer);
   const toast = root.querySelector('[data-toast]');
@@ -299,7 +277,6 @@ root.addEventListener('click', (event) => {
     button.setAttribute('aria-label', show ? w().hideKey : w().showKey);
   }
   if (button.hasAttribute('data-refresh')) verifyKey(key, { isRefresh: true });
-  if (button.hasAttribute('data-notice-ack')) ackNotice(button);
   if (button.hasAttribute('data-sign-out')) {
     authRequest?.abort();
     key = '';
