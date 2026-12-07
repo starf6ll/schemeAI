@@ -1,0 +1,20 @@
+❇️ {TOKENS} Tokens for GPT, Claude, GLM, Grok, DeepSeek & More!
+🚀 Get access to modern AI models for coding, development, research, information analysis and everyday tasks.
+🤖 Available models:
+• GPT-6.2 Astra + Sol
+• Claude Fable 5.2 + 5.1
+• Claude Opus 5.5
+• And many more!
+🎁 What you get:
+• 🔑 API key with {TOKENS} tokens
+• 📖 Detailed setup and connection guide
+• 🌐 Personal dashboard with balance and request history
+• 💻 Compatibility with popular AI clients
+❓ FAQ
+• 🔑 This is an API key, not a subscription. You can use it with your own account in compatible clients.
+• 🔒 Your API key is intended for personal use. Do not share it with others.
+• 💻 Compatible with Claude Code, Codex CLI, OpenCode, Cursor, VS Code and other supported applications.
+• 🔗 Supported protocols: OpenAI Chat Completions and Anthropic Messages.
+⚠️ Important:
+Access is provided through our own API gateway. This is not an official subscription from OpenAI, Anthropic or other AI model providers.
+🔄 Instant delivery: Your API key and setup instructions are delivered automatically immediately after successful payment!

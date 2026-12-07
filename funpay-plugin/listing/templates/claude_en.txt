@@ -1,0 +1,40 @@
+❄️ {TOKENS} tokens and one key to every strong model — no subscription, no auto-renewals, no waiting.
+
+{TIER_LINE}
+
+Claude Fable 5.2, Opus 5.5 and Sonnet 5.5 are the models developers pick inside Claude Code, Codex and OpenCode. One key unlocks the whole catalog: from quick fixes to hard code, data analysis and long-form writing.
+
+🔑 What you get
+• An API key with {TOKENS} tokens — delivered automatically right after payment
+• Access to Claude Fable 5.2 · Opus 5.5 · Sonnet 5.5 and other catalog models
+• Personal dashboard: balance, request history, token spend
+• Ready-made guides for Claude Code, Codex CLI, OpenCode, Cursor and VS Code
+• 🎁 +10% tokens for a 5-star review
+
+⚡ Why people buy here
+• The key lands in your chat within seconds — 24/7, even at night
+• One key for every model, OpenAI Chat Completions and Anthropic Messages
+• Transparent spend: your exact balance is always in the dashboard
+• Real support: we help you connect and tune your setup
+
+💻 Connect in 3 steps
+1. Copy the key from the message after payment
+2. Paste it into your client as the API key
+3. Set the baseURL: https://freezerai.vercel.app/ (for OpenAI-compatible clients — https://freezerai.vercel.app/v1/)
+
+📚 Useful links
+• Docs: https://freezerai.vercel.app/docs
+• Balance and history: https://freezerai.vercel.app/dashboard
+• Model catalog: https://freezerai.vercel.app/models
+
+❔ FAQ
+• Is this a subscription? No. It is a prepaid API key with a fixed token amount — no renewals, no charges.
+• Will the tokens expire if I do not use them for a month? No, the balance waits for you.
+• Does it work with Claude Code? Yes, and with Codex CLI, OpenCode, Cursor and VS Code.
+• My client shows a different spend. Why? Clients count tokens their own way; the exact balance is in the dashboard.
+• Can I share the key? The key is for personal use.
+
+⚠️ Important
+Access runs through FreezerAI's own API gateway. This is not an official subscription from OpenAI, Anthropic or any other model provider.
+
+❄️ FreezerAI — cold access to hot models.
