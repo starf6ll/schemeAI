@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -93,34 +94,14 @@ def product_file(millions: float) -> str:
     return f"APIs_{slug}_tokens.txt"
 
 
-def tier_line_ru(millions: float) -> str:
-    if millions <= 6:
-        return "Пробный объём: хватит, чтобы проверить модели на своих задачах."
-    if millions <= 35:
-        return "Рабочий объём на несколько недель обычной работы."
-    if millions <= 150:
-        return "На большие проекты и несколько инструментов сразу."
-    return "С запасом на месяцы работы."
-
-
-def tier_line_en(millions: float) -> str:
-    if millions <= 6:
-        return "A trial volume: enough to test the models on your own tasks."
-    if millions <= 35:
-        return "A working volume for a few weeks of regular use."
-    if millions <= 150:
-        return "Enough for big projects and several tools at once."
-    return "A reserve for months of work."
-
-
 def title_claude_ru(millions: float) -> str:
-    return (f"❄️ API КЛЮЧ {tokens_ru(millions)} / {vol_ru(millions)} ТОКЕНОВ • "
-            f"CLAUDE FABLE 5.2 • OPUS 5.5 • SONNET 5.5 • ⚡ АВТОВЫДАЧА • 🎁 +10% ЗА ОТЗЫВ")
+    return (f"🌊 {vol_ru(millions)} ТОКЕНОВ【 Fable 5.2 ✦ Opus 5.5 ✦ Sonnet 5.5 】🌊"
+            f"🔑 API-КЛЮЧ 🔑⚡ АВТОВЫДАЧА ⚡🎁 БОНУС +10% 🎁")
 
 
 def title_claude_en(millions: float) -> str:
-    return (f"❄️ API KEY {tokens_en(millions)} / {vol_en(millions)} TOKENS • "
-            f"CLAUDE FABLE 5.2 • OPUS 5.5 • SONNET 5.5 • ⚡ INSTANT • 🎁 +10% FOR REVIEW")
+    return (f"🌊 {vol_en(millions)} TOKENS【 Fable 5.2 ✦ Opus 5.5 ✦ Sonnet 5.5 】🌊"
+            f"🔑 API KEY 🔑⚡ INSTANT DELIVERY ⚡🎁 BONUS +10% 🎁")
 
 
 def title_plain_ru(millions: float, models: str) -> str:
@@ -139,29 +120,33 @@ def render(name: str, **values: str) -> str:
 
 
 def live_lot_ids(lots_path: Path | None) -> dict[tuple[str, int], int]:
-    """Map (family, volume) -> lot id from the assistant's live snapshot."""
+    """Map (family, volume) -> lot id from the assistant's live snapshot.
+
+    Titles arrive through FunPay with extra fields glued on the end
+    (``, Другое количество, 5кк токенов, Без захода на аккаунт``), so the
+    volume is read with a regex from the head of the title, not by splitting.
+    """
     if not lots_path or not lots_path.exists():
         return {}
     data = json.loads(lots_path.read_text(encoding="utf-8"))
     families = {
         "Fable": "claude",
-        "GPT-6.2": "gpt",
-        "GLM 5.3": "glm",
-        "Grok 4.7": "grok",
+        "GPT-6": "gpt",
+        "GLM": "glm",
+        "Grok": "grok",
     }
+    volume_re = re.compile(r"(\d+(?:[.,]\d+)?)\s*(МЛН|МЛРД)", re.IGNORECASE)
     result = {}
     for lot in data["lots"]:
         title = lot["title"]
-        family = next((key for needle, key in families.items() if needle in title), None)
+        family = next((key for needle, key in families.items() if needle.lower() in title.lower()), None)
         if not family:
             continue
-        head = title.split("|")[0]
-        number, unit = head.replace("✨", "").strip().split(" ", 1)
-        try:
-            millions = float(number.replace(",", "."))
-        except ValueError:
+        match = volume_re.search(title[:80])
+        if not match:
             continue
-        if "МЛРД" in unit:
+        millions = float(match.group(1).replace(",", "."))
+        if match.group(2).upper() == "МЛРД":
             millions *= 1000
         result[(family, int(millions))] = int(lot["id"])
     return result
@@ -182,12 +167,8 @@ def build(lots_path: Path | None) -> dict:
             if experimental:
                 title_ru = title_claude_ru(millions)
                 title_en = title_claude_en(millions)
-                desc_ru = (claude_ru
-                           .replace("{TOKENS}", tokens_ru(millions))
-                           .replace("{TIER_LINE}", tier_line_ru(millions)))
-                desc_en = (claude_en
-                           .replace("{TOKENS}", tokens_en(millions))
-                           .replace("{TIER_LINE}", tier_line_en(millions)))
+                desc_ru = claude_ru.replace("{TOKENS}", tokens_ru(millions))
+                desc_en = claude_en.replace("{TOKENS}", tokens_en(millions))
             else:
                 title_ru = title_plain_ru(millions, meta["models"])
                 title_en = title_plain_en(millions, meta["models_en"])

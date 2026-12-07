@@ -1,24 +1,28 @@
-❄️ {TOKENS} tokens for Claude Fable 5.2, Opus 5.5 and Sonnet 5.5.
+🌨️ {TOKENS} tokens for GPT-6.2, Claude Fable 5.2, GLM 5.3, Grok 4.7, DeepSeek V4.1 and other models! Get access to cutting-edge flagship AI models for programming, development, data analysis and everyday tasks.
 
-{TIER_LINE}
+📌 AVAILABLE MODELS:
+✧ GPT-6.2 Astra + Sol | GPT-6.1 Terra | GPT-6 Luna
+✦ Claude Fable 5.2 | Opus 5.5 | Sonnet 5.5 | Haiku 5.5
+✧ DeepSeek V4 | DeepSeek V4.1 Flash
+✦ And other models!
 
-One key for the whole catalog — Claude, GPT, GLM, Grok, DeepSeek. No subscription, and nobody logs into your account.
+✅ AFTER PURCHASE YOU RECEIVE:
+✧ 🔑 An API key with {TOKENS} tokens
+✦ 📖 A detailed guide to connection and setup
+✧ 🗃️ A personal dashboard with balance and request history
+✦ 🔓 Compatibility with popular AI clients
+✧ 🎁 A +10% bonus to your total token amount for a 5-star review
 
-🔑 After payment you get in the chat
-• An API key with {TOKENS} tokens
-• A setup guide for Windows, macOS and Linux
-• A personal dashboard: balance, request history, spend per model
+⚡ AUTOMATIC DELIVERY:
+The API key and the guide are sent right after a successful payment! Feel free to buy without waiting for my reply
 
-💻 Works in Claude Code, Codex CLI, OpenCode, Cursor, Cline, VS Code, your own scripts and bots. OpenAI Chat Completions and Anthropic Messages are supported, so any client that accepts a custom API endpoint will work.
+❓ FAQ:
+✦ 🔑 This is an API key, not a subscription. You can use it from your own account in a compatible client.
+✧ 🔒 The API key is intended for personal use. Do not share it with third parties.
+✦ 💻 Supported: Claude Code, Codex CLI, OpenCode, Cursor and other clients.
+✧ 🔗 Supported protocols: OpenAI Chat Completions and Anthropic Messages.
 
-💰 Tokens do not expire and nothing renews by itself. You are charged only for what you actually use, and each model has its own rate. The exact balance is always in the dashboard.
+⚠️ IMPORTANT:
+Access is provided through our own API gateway. This is not an official subscription from OpenAI, Anthropic or other model developers.
 
-🎁 Leave a 5-star review and I add another 10% of tokens to the same key.
-
-⚡ Delivery is automatic, around the clock: the key and the guide arrive right after payment.
-
-❗ The key is for one person, not for streaming bots. A Claude Pro subscription and the claude.ai web app are not included — this is API access.
-
-Something not connecting, or a question — message me in the order chat and I will help. If the key does not work through no fault of yours, I will replace it.
-
-⚠️ Access runs through the FreezerAI API gateway. This is not an official subscription from Anthropic, OpenAI or any other model provider.
+❓ Still have questions? Message me in the seller chat: I will provide all the information you need.
