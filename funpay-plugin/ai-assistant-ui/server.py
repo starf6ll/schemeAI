@@ -38,7 +38,7 @@ DEFAULT_KNOWLEDGE = """FreezerAI — доступ к нейросетям чер
 • API совместим с OpenAI: base_url https://freezerai.vercel.app/v1. Есть и Anthropic-совместимый режим.
 • Ключ sk-… выдаётся в чате FunPay сразу после оплаты. В клиенте укажи base_url и ключ.
 • Поддержка — в этом чате FunPay. Человек — по команде «!оператор».
-• Модели API (ID — публичное имя для поля model). Множители и наценки не раскрываются.
+• Модели API (ID — публичное имя для поля model). Цена финальная и указана в лоте; скрытых множителей, доплат и подмены моделей нет.
   ChatGPT: gpt-6.2-sol (GPT 6.2 Sol), gpt-6.2-astra (GPT 6.2 Astra), gpt-6.1-sol, gpt-6.1-terra,
   gpt-6-sol, gpt-6-astra, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna.
   Claude: claude-fable-5-2 (Fable 5.2), claude-fable-5-1, claude-opus-5-5 (Opus 5.5),
