@@ -15,7 +15,7 @@ await writeFile('dist/catalog-snapshot.mjs', `export default ${JSON.stringify(co
 for (const page of Object.keys(pages)) {
   const title = page === 'home' ? 'FreezerAI — модели для твоего кода' : `${words.ru[page] || words.ru.notFound} | FreezerAI`;
   const filename = page === 'home' ? 'index' : page;
-  const noindex = ['dashboard', 'admin', '404'].includes(page) ? '<meta name="robots" content="noindex">' : '';
+  const noindex = ['dashboard', '404'].includes(page) ? '<meta name="robots" content="noindex">' : '';
   await writeFile(`dist/${filename}.html`, `<!doctype html>
 <html lang="ru" data-theme="dark" data-page="${page}" data-api-base="${escape(context.base)}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

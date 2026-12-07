@@ -228,16 +228,6 @@ pre { font-size: .875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .notice-ack { min-height: var(--control); padding: 0 16px; color: var(--notice-soft); background: transparent; border: 1px solid var(--notice-line); border-radius: var(--control-radius); font: inherit; font-weight: 700; cursor: pointer; }
 .notice-ack:hover { color: var(--notice-strong); border-color: var(--notice-soft); }
 .notice-ack:disabled { opacity: .6; cursor: default; }
-.admin-panel { padding: var(--panel); background: var(--surface); border-radius: var(--radius); min-width: 0; }
-.admin-panel form { display: grid; gap: 8px; }
-.admin-panel label { display: block; margin-top: 8px; font-weight: 700; }
-.admin-panel input, .admin-panel textarea { width: 100%; min-width: 0; padding: 12px; color: var(--text); background: var(--sky); border: 1px solid var(--field-edge); border-radius: var(--control-radius); font: inherit; }
-.admin-panel textarea { min-height: 168px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .875rem; line-height: 1.6; }
-.admin-panel input:focus-visible, .admin-panel textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
-.admin-panel .notice { margin: 0; color: var(--muted); font-size: .875rem; }
-.admin-submit { margin-top: 8px; }
-.admin-result:not(:empty) { display: grid; gap: 4px; margin-top: 4px; font-size: .875rem; }
-.admin-result:not(:empty) strong { color: var(--text); }
 .history { margin-top: var(--gap); padding: var(--panel); background: var(--surface); border-radius: var(--radius); min-width: 0; }
 .history-table { margin-top: 12px; }
 .history-head, .history-row { display: grid; grid-template-columns: 168px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-width: 0; }

@@ -211,37 +211,6 @@ async function ackNotice(button) {
   }
 }
 
-async function submitAdmin(form) {
-  const data = new FormData(form);
-  const status = form.querySelector('[data-admin-status]');
-  const result = form.querySelector('[data-admin-result]');
-  const secret = String(data.get('secret') || '').trim();
-  const keys = String(data.get('keys') || '').trim();
-  const order = String(data.get('order') || '').trim();
-  status.textContent = '';
-  result.textContent = '';
-  if (!keys) { status.textContent = w().adminEmptyKeys; return; }
-  if (!order) { status.textContent = w().adminEmptyOrder; return; }
-  const pending = form.querySelector('button[type="submit"]');
-  pending.disabled = true;
-  try {
-    const response = await fetch('/api/admin/notices', {
-      method: 'POST',
-      headers: { 'x-admin-secret': secret, 'content-type': 'application/json' },
-      body: JSON.stringify({ keys, order }),
-      cache: 'no-store',
-      signal: AbortSignal.timeout(15000),
-    });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw Error(body?.error?.message || 'failed');
-    result.innerHTML = `<p><strong>${w().adminAttached}</strong> ${Number(body.attached) || 0}</p>${Number(body.missing) ? `<p><strong>${w().adminMissing}</strong> ${Number(body.missing)}</p>` : ''}`;
-  } catch {
-    status.textContent = w().adminError;
-  } finally {
-    pending.disabled = false;
-  }
-}
-
 
 function feedback(message) {
   clearTimeout(feedbackTimer);
@@ -342,11 +311,6 @@ root.addEventListener('click', (event) => {
 });
 
 root.addEventListener('submit', (event) => {
-  if (event.target.matches('[data-admin]')) {
-    event.preventDefault();
-    submitAdmin(event.target);
-    return;
-  }
   if (!event.target.matches('[data-login]')) return;
   event.preventDefault();
   verifyKey(String(new FormData(event.target).get('key')).trim());

@@ -89,16 +89,6 @@ export function noticeSections(w, notices) {
   return (Array.isArray(notices) ? notices : []).map((notice) => noticeSection(w, notice)).join('');
 }
 
-export function adminForm(w) {
-  return `<section class="admin-panel" aria-label="${w.admin}"><form data-admin method="post">
-    <label for="admin-secret">${w.adminSecret}</label><div class="key-field">${icon('key')}<input id="admin-secret" type="password" name="secret" required spellcheck="false" autocomplete="off" maxlength="200" placeholder="••••••••"></div>
-    <label for="admin-keys">${w.adminKeys}</label><textarea id="admin-keys" name="keys" rows="7" required spellcheck="false" placeholder="sk-…&#10;sk-…"></textarea><p class="notice">${w.adminKeysHint}</p>
-    <label for="admin-order">${w.adminOrder}</label><input id="admin-order" name="order" required spellcheck="false" maxlength="200" placeholder="${w.adminOrderHint}">
-    <div class="admin-submit"><button class="button primary" data-ripple type="submit">${w.adminAttach}${icon('arrow_forward')}</button></div>
-    <p class="form-error" role="status" data-admin-status></p><div class="admin-result" data-admin-result></div>
-  </form></section>`;
-}
-
 export function accountView(w, context, account, key) {
   const date = new Date(account.createdAt);
   const notices = noticeSections(w, account.notices);
@@ -113,7 +103,6 @@ export function accountView(w, context, account, key) {
 export const pages = {
   home, models: catalog, docs,
   dashboard: (w) => `${heading(w.dashboard, w.dashboardText)}<div data-session>${loginForm(w)}</div>`,
-  admin: (w) => `${heading(w.admin, w.adminText)}${adminForm(w)}`,
   privacy: (w) => heading(w.privacy, w.privacyText),
   '404': (w) => `${heading(w.notFound, w.notFoundText)}<a class="button primary" data-ripple href="/">${w.backHome}</a>`,
 };
