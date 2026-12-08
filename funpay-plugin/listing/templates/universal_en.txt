@@ -11,7 +11,7 @@
 ✦ 📖 A detailed guide to connection and setup
 ✧ 🗃️ A personal dashboard with balance and request history
 ✦ 🔓 Compatibility with popular AI clients
-✧ 🎁 A +10% bonus to your total token amount for a 5-star review
+✧ 🎁 A +10% bonus to your total token amount for a positive review rated 5 stars
 
 ⚡ AUTOMATIC DELIVERY:
 The API key and the guide are sent right after a successful payment! Feel free to buy without waiting for my reply
@@ -21,8 +21,9 @@ The API key and the guide are sent right after a successful payment! Feel free t
 ✧ 🔒 The API key is intended for personal use. Do not share it with third parties.
 ✦ 💻 Supported: Claude Code, Codex CLI, OpenCode, Cursor and other clients.
 ✧ 🔗 Supported protocols: OpenAI Chat Completions and Anthropic Messages.
+✦ 🌐 No VPN is required for users in Russia.
 
 ⚠️ IMPORTANT:
 Access is provided through our own API gateway. This is not an official subscription from OpenAI, Anthropic or other model developers.
 
-❓ Still have questions? Message me in the seller chat: I will provide all the information you need.
+❓ Still have questions? Message me in the seller chat: I will provide all the information you need. Personal API not working? We will replace your key or refund your money.
