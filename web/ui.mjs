@@ -56,7 +56,7 @@ let selectedDocs = page === 'docs' ? location.hash : '';
 const w = () => words[lang];
 const context = () => ({ lang, mode, base, models, key });
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-const motionCurve = 'cubic-bezier(.22, 1, .36, 1)';
+const motionCurve = 'cubic-bezier(.05, .7, .1, 1)';
 
 function updateModels() {
   if (page !== 'models') return;
@@ -118,7 +118,7 @@ function render() {
   updateModels();
   if (page === 'dashboard' && account) root.querySelector('[data-session]').innerHTML = accountView(w(), context(), account, key);
   updateDocLocation();
-  appear(main.firstElementChild, { distance: 4, duration: 200 });
+  if (!main.firstElementChild?.classList.contains('hero')) appear(main.firstElementChild, { distance: 4, duration: 200 });
 }
 
 function updateDocLocation() {
@@ -238,6 +238,20 @@ root.addEventListener('pointerdown', (event) => {
 }, { passive: true });
 
 root.addEventListener('click', (event) => {
+  const anchor = event.target.closest('a[href^="#"]');
+  if (anchor && anchor.hash.length > 1) {
+    const target = document.getElementById(decodeURIComponent(anchor.hash.slice(1)));
+    if (target) {
+      event.preventDefault();
+      if (anchor.closest('.reference-nav')) {
+        selectedDocs = anchor.hash;
+        updateDocLocation();
+      }
+      target.scrollIntoView({ behavior: reducedMotion.matches ? 'auto' : 'smooth', block: 'start' });
+      target.focus({ preventScroll: true });
+      if (location.hash !== anchor.hash) history.pushState(null, '', anchor.hash);
+    }
+  }
   const surface = event.target.closest('[data-ripple]');
   if (event.detail === 0 && surface) ripple(surface, event);
   const button = event.target.closest('button');
@@ -314,11 +328,7 @@ async function start() {
     addEventListener('hashchange', () => { selectedDocs = location.hash; updateDocLocation(); });
   }
   const main = root.querySelector('main');
-  const featured = main.querySelector('.hero');
-  if (featured) {
-    appear(featured.querySelector('.hero-copy'));
-    appear(featured.querySelector('.hero-art'), { delay: 48 });
-  } else {
+  if (!main.querySelector('.hero')) {
     appear(main.firstElementChild);
     if (!location.hash) appear(main.children[1], { delay: 48 });
   }

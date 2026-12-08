@@ -34,7 +34,9 @@ function shortcut(page, text, glyph, w) {
 }
 
 function home(w, context) {
-  return `<section class="hero"><div class="hero-copy"><h1>${w.hero.map((line) => `<span>${line}</span>`).join('')}</h1><p>${w.intro}</p><a class="button primary" data-ripple href="/dashboard">${w.dashboard}${icon('arrow_forward')}</a></div><div class="hero-art" aria-hidden="true"></div></section>
+  let step = 0;
+  const title = w.hero.map((line) => `<span class="hero-line">${line.split(' ').map((word) => `<span class="hero-word" style="--step:${step++}">${escape(word)}</span>`).join(' ')}</span>`).join(' ');
+  return `<section class="hero"><div class="hero-copy"><h1>${title}</h1><p>${w.intro}</p><a class="button primary" data-ripple href="/dashboard">${w.dashboard}${icon('arrow_forward')}</a></div><div class="hero-art" aria-hidden="true"></div></section>
     ${endpointPanel(w, context.base, context.mode)}
     <nav class="shortcuts" aria-label="FreezerAI">${shortcut('models', w.modelTeaser, 'stacks', w)}${shortcut('docs', w.docsTeaser, 'terminal', w)}</nav>
     <section class="faq" aria-labelledby="faq-title"><h2 id="faq-title">${w.faqTitle}</h2><div class="faq-list">${w.faqs.map(([q, a], index) => `<div class="faq-item"><button class="faq-trigger" type="button" data-ripple aria-expanded="false" aria-controls="faq-answer-${index}">${q}${icon('expand_more')}</button><div class="faq-answer" id="faq-answer-${index}" aria-hidden="true"><div><p>${a}</p></div></div></div>`).join('')}</div></section>`;
@@ -66,7 +68,7 @@ function docs(w, context) {
   return `${heading(w.docs, w.docsText)}<div class="reference">
     <nav class="reference-nav" aria-label="${w.onThisPage}"><h2>${w.onThisPage}</h2>${list.map(({ id, title }) => `<a href="#${id}">${title}</a>`).join('')}</nav>
     <div class="reference-body"><aside class="callout">${icon('key')}<span>${context.key ? w.docsKeyReady : w.docsKeyHint}</span></aside>
-    ${list.map(({ id, title, reference, code, ...text }) => `<article class="guide" id="${id}"><div class="section-title"><h2>${title}</h2><a class="icon-button" data-ripple href="${reference}" aria-label="${ru ? 'Документация' : 'Official docs'}: ${title}">${icon('open_in_new')}</a></div><p>${text[context.lang]}</p><div class="code-panel"><div class="code-tools"><span>${syntax[id] || (ru ? 'Настройки' : 'Settings')}</span>${copyButton(code, w, { compact: true })}</div><pre><code>${escape(code)}</code></pre></div></article>`).join('')}</div>
+    ${list.map(({ id, title, reference, code, ...text }) => `<article class="guide" id="${id}" tabindex="-1"><div class="section-title"><h2>${title}</h2><a class="icon-button" data-ripple href="${reference}" aria-label="${ru ? 'Документация' : 'Official docs'}: ${title}">${icon('open_in_new')}</a></div><p>${text[context.lang]}</p><div class="code-panel"><div class="code-tools"><span>${syntax[id] || (ru ? 'Настройки' : 'Settings')}</span>${copyButton(code, w, { compact: true })}</div><pre><code>${escape(code)}</code></pre></div></article>`).join('')}</div>
   </div>`;
 }
 
