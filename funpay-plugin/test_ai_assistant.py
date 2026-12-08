@@ -100,12 +100,15 @@ class PromptTests(unittest.TestCase):
         self.assertIn("• #84201002 · Claude · 10 млн · 990 ₽ · 2 шт", prompt)
         self.assertNotIn("offer?id=84201002", prompt)
 
-    def test_prompt_denies_hidden_multipliers_without_sounding_suspicious(self):
+    def test_prompt_lists_public_multipliers_without_secret_wording(self):
         config = make_config()
         prompt = ai.build_system_prompt(config["profiles"][0], LOTS[0], config, LOTS)
-        self.assertIn("Никаких скрытых множителей", prompt)
-        self.assertIn("внутренняя информация", prompt)  # only as a forbidden phrase
-        self.assertIn("Запрещены формулировки", prompt)
+        self.assertIn("• Модели и их множители", prompt)
+        self.assertIn("GPT 6.2 Sol — 5", prompt)
+        self.assertIn("Kimi K3.1 Pro Uncensored — 40", prompt)
+        lowered = prompt.lower()
+        for word in ("скрыт", "подмен", "нацен", "секрет"):
+            self.assertNotIn(word, lowered)
 
 
 class SafetyTests(unittest.TestCase):
