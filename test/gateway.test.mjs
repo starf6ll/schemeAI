@@ -1638,3 +1638,35 @@ test('a six-word stream still ends with the confirmation link', async (t) => {
   assert.match(output, /"finish_reason":"stop"/);
   assert.ok(output.trimEnd().endsWith('data: [DONE]'));
 });
+
+test('a gated native Anthropic stream still delivers the order link', async (t) => {
+  fallbackFixture(t);
+  const capture = {
+    notice: { id: 'n1', kind: 'order-confirmation', orderId: 'ABC123', orderUrl: 'https://funpay.com/orders/ABC123/', createdAt: 'now', createdBy: 'plugin' },
+    confirmRequests: 9,
+    priorHistory: [],
+  };
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    // Native Messages stream whose answer never mentions the order.
+    const events = [
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Готово."}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(events), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/messages', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'claude-sonnet-5-5', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(res.statusCode, 200);
+  assert.ok(output.includes('https://funpay.com/orders/ABC123/'));
+  assert.match(output, /"type":"content_block_start","index":1/);
+  assert.match(output, /message_stop/);
+});

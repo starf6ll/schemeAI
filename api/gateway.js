@@ -1073,6 +1073,9 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
   let outputText = '';
   let billed = null;
   let sawStop = false;
+  let sawTool = false;
+  let linkSent = false;
+  let lastIndex = -1;
   const gateTokens = gate?.prompt ? estimateTokens(gate.prompt) : 0;
 
   const handleEvent = async (raw) => {
@@ -1089,6 +1092,11 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
     const eventType = data?.type || type;
     usage = mergeUsage(usage, usageFromEvent(data));
     if (typeof data?.delta?.text === 'string') outputText += data.delta.text;
+    if (eventType === 'content_block_start') {
+      if (data?.content_block?.type === 'tool_use') sawTool = true;
+      const index = Number(data?.index);
+      if (Number.isFinite(index)) lastIndex = Math.max(lastIndex, index);
+    }
     if (eventType === 'message_stop' || eventType === 'message_delta' && data?.delta?.stop_reason) sawStop = true;
     // Native event names and payloads pass through, but an error event is rewritten
     // so the provider's message never reaches the client. Usage produced so far is
@@ -1097,6 +1105,19 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
       if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, gateTokens);
       res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: ERROR_TEXT.unavailable } })}\n\n`);
       return false;
+    }
+    if (eventType === 'message_delta' && gate?.active && !sawTool && !linkSent
+      && outputText.trim() && !outputText.includes(gate.orderUrl)) {
+      // The model answered but dropped the closing paragraph: stream it as a text
+      // delta next to the answer, before the stream closes.
+      const text = confirmationSuffix(gate);
+      const index = lastIndex + 1;
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } })}\n\n`);
+      res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: `\n\n${text}` } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index })}\n\n`);
+      lastIndex = index;
+      outputText += `\n\n${text}`;
+      linkSent = true;
     }
     if (eventType === 'message_stop' && !billed) {
       billed = await bill(apiKey, body, usage, model.multiplier, outputText, gateTokens);
