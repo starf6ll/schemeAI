@@ -1182,3 +1182,94 @@ test('an error event mid-stream is replaced with our own text', async (t) => {
   assert.doesNotMatch(output, /etage|account 42/i);
   assert.match(output, /temporarily unavailable/i);
 });
+
+test('an empty 200 completion is treated as a failure and retried', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'gpt-6-sol', name: 'GPT 6 Sol', multiplier: 5 }], capture);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push(body.model);
+    if (body.model === 'gpt-6-sol') {
+      // A 200 that carries no content at all: this is what the upstream returns
+      // for a model it cannot really serve.
+      return Response.json({
+        id: 'chatcmpl-empty', model: 'gpt-6-sol', choices: [],
+        usage: { prompt_tokens: 11, completion_tokens: 0, total_tokens: 11 },
+      });
+    }
+    assert.equal(body.model, 'glm-5.3-flash');
+    return Response.json({
+      id: 'chatcmpl-ok', model: 'glm-5.3-flash',
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-sol', messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(calls, ['gpt-6-sol', 'glm-5.3-flash']);
+  assert.equal(response.data.choices[0].message.content, 'ok');
+  assert.equal(response.data.model, 'gpt-6-sol');
+  assert.equal(response.headers['x-freezerai-fallback'], 'glm-5.3-flash');
+});
+
+test('an empty completion is never returned as a successful answer', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'gpt-6-sol', name: 'GPT 6 Sol', multiplier: 5 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return Response.json({
+      id: 'chatcmpl-empty', model: 'x', choices: [],
+      usage: { prompt_tokens: 11, completion_tokens: 0, total_tokens: 11 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-sol', messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(response.statusCode, 502);
+  assert.match(response.data.error.message, /temporarily unavailable/i);
+});
+
+test('a stream that ends without content is retried on the fallback', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'gpt-6-sol', name: 'GPT 6 Sol', multiplier: 5 }], capture);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push(body.model);
+    if (body.model === 'gpt-6-sol') {
+      const chunks = [
+        'data: {"model":"gpt-6-sol","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":0,"total_tokens":11}}\n\n',
+        'data: [DONE]\n\n',
+      ].map((chunk) => new TextEncoder().encode(chunk));
+      return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    assert.equal(body.model, 'glm-5.3-flash');
+    const chunks = [
+      'data: {"model":"glm-5.3-flash","choices":[{"delta":{"content":"ok"}}]}\n\n',
+      'data: {"model":"glm-5.3-flash","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+      'data: [DONE]\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-sol', stream: true, messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(calls, ['gpt-6-sol', 'glm-5.3-flash']);
+  assert.equal(res.headers['x-freezerai-fallback'], 'glm-5.3-flash');
+  assert.match(output, /"content":"ok"/);
+});

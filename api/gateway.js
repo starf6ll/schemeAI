@@ -203,6 +203,31 @@ function sanitizedEvent(event) {
   return { ...event, error: { ...(typeof event.error === 'object' ? event.error : {}), message, type: event.error?.type || 'api_error' } };
 }
 
+// An upstream that does not really serve a model can still answer 200 with an empty
+// completion: no content, no tool calls, zero completion tokens and no finish
+// reason. Such a reply is a failure, not a result, and must be retried.
+export function isEmptyCompletion(payload) {
+  if (!payload || typeof payload !== 'object') return true;
+  if (payload.error) return true;
+  const usage = payload.usage || {};
+  const completionTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || 0;
+  if (Array.isArray(payload.choices) && payload.choices.length) {
+    const choice = payload.choices[0] || {};
+    const message = choice.message || {};
+    const hasText = typeof message.content === 'string' && message.content.trim();
+    const hasParts = Array.isArray(message.content) && message.content.length > 0;
+    const hasTools = Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
+    const hasRefusal = typeof message.refusal === 'string' && message.refusal.trim();
+    if (hasText || hasParts || hasTools || hasRefusal) return false;
+    if (choice.finish_reason) return false;
+    return completionTokens === 0;
+  }
+  // Responses API shape.
+  if (Array.isArray(payload.output) && payload.output.length) return false;
+  if (typeof payload.output_text === 'string' && payload.output_text.trim()) return false;
+  return true;
+}
+
 function fallbackHeaders(fallback) {
   return fallback ? { 'x-freezerai-fallback': fallback.body?.model || fallbackModel() } : {};
 }
@@ -472,10 +497,16 @@ async function proxyStandard(req, res, path, body, apiKey) {
   let payload = errorPayload(await upstream.text());
   let fallback = null;
   const embeddedFailure = upstream.ok && payload?.error && isModelFailure(503, payload);
-  if ((!upstream.ok && isModelFailure(upstream.status, payload)) || embeddedFailure) {
+  const emptySuccess = upstream.ok && !payload?.error && isEmptyCompletion(payload);
+  if ((!upstream.ok && isModelFailure(upstream.status, payload)) || embeddedFailure || emptySuccess) {
     fallback = fallbackRequest(path, body, body.model || model.id);
     const retry = await fetchUpstream(path, fallback.body);
     const retryPayload = errorPayload(await retry.text());
+    // An empty retry is still better than nothing: send our own error rather than
+    // an empty 200 the client would treat as a successful answer.
+    if (retry.ok && isEmptyCompletion(retryPayload)) {
+      return sendJson(res, 502, { error: { message: ERROR_TEXT.unavailable, type: 'api_error' } }, fallbackHeaders(fallback));
+    }
     if (!retry.ok || retryPayload?.error) return sendUpstreamError(res, retry.ok ? 502 : retry.status, retryPayload);
     upstream = retry;
     payload = retryPayload;
@@ -487,32 +518,39 @@ async function proxyStandard(req, res, path, body, apiKey) {
   return sendJson(res, 200, payload, { 'x-freezerai-charged-tokens': String(billed.chargedTokens), 'x-freezerai-remaining-tokens': String(billed.remaining), ...fallbackHeaders(fallback) });
 }
 
-// A 200 response can still carry an error: some upstreams open the SSE stream and
-// then send a single error event. Peek at the first bytes before committing headers
-// so that case can still be retried on the fallback.
-async function peekStream(upstream) {
+// A 200 response can still be useless: some upstreams open the SSE stream and then
+// send one error event, or finish immediately with no content and zero tokens. Read
+// ahead until the first real content (or an error) appears, so those cases can be
+// retried on the fallback. The client loses no latency: a streaming client is
+// waiting for that first token anyway.
+async function probeStream(upstream) {
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '';
+  let text = '';
   let errorEvent = null;
-  while (!errorEvent) {
+  let hasContent = false;
+  while (!hasContent && !errorEvent) {
     const { done, value } = await reader.read();
     if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    for (const line of buffer.split('\n')) {
+    text += decoder.decode(value, { stream: true });
+    for (const line of text.split('\n')) {
       if (!line.startsWith('data:')) continue;
       const raw = line.slice(5).trim();
       if (!raw || raw === '[DONE]') continue;
-      try {
-        const event = JSON.parse(raw);
-        if (event?.error) errorEvent = event;
-      } catch { /* partial payload, keep reading */ }
-      // A complete data line was the first thing we saw: stop peeking.
-      if (!errorEvent) return { errorEvent: null, body: replayStream(reader, buffer) };
+      let event = null;
+      try { event = JSON.parse(raw); } catch { continue; }
+      if (event?.error) { errorEvent = event; break; }
+      const choice = event?.choices?.[0] || {};
+      if (choice.delta?.content || (Array.isArray(choice.delta?.tool_calls) && choice.delta.tool_calls.length)) {
+        hasContent = true;
+        break;
+      }
+      if (event?.type === 'content_block_delta' || event?.delta?.text) { hasContent = true; break; }
     }
-    if (buffer.length > 256 * 1024 && !errorEvent) break;
+    if (text.length > 256 * 1024) break;
   }
-  return { errorEvent, body: errorEvent ? null : replayStream(reader, buffer) };
+  if (errorEvent) return { errorEvent, hasContent: false, body: null };
+  return { errorEvent: null, hasContent, body: replayStream(reader, text) };
 }
 
 function replayStream(reader, first) {
@@ -542,10 +580,19 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
   let fallback = null;
   let peeked = null;
   if (upstream.ok && upstream.body) {
-    peeked = await peekStream(upstream);
-    if (peeked.errorEvent) {
-      // Treat an inline error event like a failed response, not like content.
+    peeked = await probeStream(upstream);
+    if (peeked.errorEvent || !peeked.hasContent) {
+      // An inline error or a stream that ends without any content is a failure.
       upstream = { ok: false, status: 502, body: null, headers: upstream.headers };
+      fallback = fallbackRequest(path, body, body.model);
+      const retry = await fetchUpstream(path, fallback.body);
+      if (!retry.ok || !retry.body) return sendUpstreamError(res, retry.status, errorPayload(await retry.text()));
+      const retryProbe = await probeStream(retry);
+      if (retryProbe.errorEvent || !retryProbe.hasContent) {
+        return sendJson(res, 502, { error: { message: ERROR_TEXT.unavailable, type: 'api_error' } }, fallbackHeaders(fallback));
+      }
+      upstream = retry;
+      peeked = retryProbe;
     }
   }
   if (!upstream.ok || !upstream.body) {
