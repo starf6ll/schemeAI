@@ -106,9 +106,15 @@ class PromptTests(unittest.TestCase):
         self.assertIn("• Модели и их множители", prompt)
         self.assertIn("GPT 6.2 Sol — 5", prompt)
         self.assertIn("Kimi K3.1 Pro Uncensored — 40", prompt)
+        self.assertIn("https://freezerai.vercel.app/models", prompt)
         lowered = prompt.lower()
         for word in ("скрыт", "подмен", "нацен", "секрет"):
             self.assertNotIn(word, lowered)
+
+    def test_models_link_survives_output_filter(self):
+        raw = "Все модели и множители — тут: https://freezerai.vercel.app/models"
+        cleaned = ai.sanitize_answer(raw, make_config(), True)
+        self.assertIn("https://freezerai.vercel.app/models", cleaned)
 
 
 class SafetyTests(unittest.TestCase):
