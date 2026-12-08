@@ -31,6 +31,13 @@ VOLUMES = [1, 1.5, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 35, 40, 45, 50, 100, 15
 LOW_VOLUME = 0.5
 LOW_PRICE = ".5"  # FunPay rejects "0.5"; it stores the price exactly as written.
 
+# FunPay's token-quantity field only accepts whole millions from 1 up, so the
+# 500K offer shows "1кк токенов" in FunPay's own suffix. The lot title,
+# description and delivery text always state the real 500 000, and the
+# description spells out what one unit means.
+UNIT_NOTE_RU = " (1 единица = 500 000 токенов; минимум к покупке 1 ₽ — 2 единицы = 1 000 000)"
+UNIT_NOTE_EN = " (1 unit = 500,000 tokens; minimum purchase is 1 ₽ — 2 units = 1,000,000)"
+
 # FunPay caps how many offers a seller may keep in some subcategories (20 is
 # the usual ceiling). Cursor (3736) refuses the 21st with «Много предложений в
 # разделе «Услуги»», Gemini (4615) with «...в разделе «Токены»», so both ladders
@@ -136,9 +143,13 @@ def tokens_en(millions: float) -> str:
     return f"{int(round(millions * 1_000_000)):,}"
 
 
-def product_file(millions: float) -> str:
+def product_file(millions: float, family: str | None = None) -> str:
     if int(millions) == 1 and millions == 1:
         return "APIs.txt"
+    # Every 500K offer needs its own queue, otherwise five sections would share
+    # one product file and could oversell the same 200 keys.
+    if millions == LOW_VOLUME:
+        return f"APIs_{family or 'shared'}_500k_tokens.txt"
     slug = f"{int(millions)}m" if millions == int(millions) else f"{millions:.1f}".replace(".", "_") + "m"
     if millions >= 1000:
         slug = "1b"
@@ -295,6 +306,14 @@ def build(lots_path: Path | None, state_path: Path | None = None) -> dict:
                 action = "update"
             else:
                 action = "create"
+            note_ru = UNIT_NOTE_RU if millions == LOW_VOLUME else ""
+            note_en = UNIT_NOTE_EN if millions == LOW_VOLUME else ""
+            # FunPay caps the description at 30 lines, so the 500K note is inline
+            # in the "API key" bullet instead of an extra paragraph.
+            desc_ru_text = (desc_ru.replace("{TOKENS}", tokens_ru(millions))
+                            .replace("{UNIT_NOTE}", note_ru))
+            desc_en_text = (desc_en.replace("{TOKENS}", tokens_en(millions))
+                            .replace("{UNIT_NOTE}", note_en))
             lots.append({
                 "family": family,
                 "node": NODES[family],
@@ -302,13 +321,13 @@ def build(lots_path: Path | None, state_path: Path | None = None) -> dict:
                 "price": price_for(millions),
                 "currency": "EUR",
                 "amount": 200,
-                "product_file": product_file(millions),
+                "product_file": product_file(millions, family),
                 "action": action,
                 "lot_id": lot_id,
                 "title_ru": title_text_ru,
                 "title_en": title_text_en,
-                "desc_ru": desc_ru.replace("{TOKENS}", tokens_ru(millions)),
-                "desc_en": desc_en.replace("{TOKENS}", tokens_en(millions)),
+                "desc_ru": desc_ru_text,
+                "desc_en": desc_en_text,
                 "delivery_ru": delivery_ru.replace("{TOKENS}", tokens_ru(millions)),
                 "image": f"claude_{f'{millions:g}'.replace('.', '_')}m.png",
             })

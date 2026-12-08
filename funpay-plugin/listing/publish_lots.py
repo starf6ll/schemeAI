@@ -37,7 +37,7 @@ KEYS_PER_LOT = 200
 SOURCE_LOT = {"claude": 84201001, "gpt": 84192728, "glm": 84380329, "grok": 84380371}
 
 sys.path.insert(0, str(HERE))
-from build_listings import NODES  # noqa: E402  (single source of truth for nodes)
+from build_listings import LOW_VOLUME, NODES  # noqa: E402  (single source of truth for nodes)
 
 
 # --------------------------------------------------------------------------- #
@@ -99,10 +99,14 @@ def check_balance(key: str) -> int:
 
 def phase_keys(state: dict, spec: dict) -> None:
     todo = []
+    seen_files = set()
     for lot in spec["lots"]:
         if lot["action"] != "create":
             continue
         name = lot["product_file"]
+        if name in seen_files:
+            continue  # two lots referencing one queue must not mint it twice
+        seen_files.add(name)
         target = PRODUCTS / name
         if name in state["products"] and target.exists():
             continue
@@ -150,8 +154,13 @@ def quantity_fields(volume: float) -> tuple[str, str]:
                  60: "60кк токенов", 100: "100кк токенов", 200: "200кк токенов"}
     if volume in canonical:
         return canonical[volume], ""
-    label = f"{volume:g}".replace(".", ",")
-    return "Другое количество", label
+    # FunPay's free-text quantity is a whole number of millions with a floor of
+    # 1: "1", "1,5" and "2" pass, "0,5" is rejected. The 500K lot therefore takes
+    # the smallest allowed value and states the real amount in its title,
+    # description and delivery text.
+    if volume == LOW_VOLUME:
+        return "Другое количество", "1"
+    return "Другое количество", f"{volume:g}"
 
 
 def phase_images(state: dict, spec: dict) -> None:
@@ -209,11 +218,14 @@ def pick_quantity(selects: dict[str, list[str]], volume: float) -> tuple[str, st
     options = selects.get("fields[quantity]") or []
     if not options:
         return "", ""
+    if volume == LOW_VOLUME:
+        # See quantity_fields: FunPay refuses anything below 1 million.
+        return "Другое количество", "1"
     label = f"{volume:g}".replace(".", ",")
     exact = f"{label}кк токенов"
     if exact in options:
         return exact, ""
-    return "Другое количество", label
+    return "Другое количество", f"{volume:g}"
 
 
 def phase_create(state: dict, spec: dict, limit: int | None = None) -> None:
@@ -264,8 +276,11 @@ def phase_create(state: dict, spec: dict, limit: int | None = None) -> None:
                 fields.lot_id = 0
                 fields.active = False
                 quantity, quantity2 = quantity_fields(lot["volume_m"])
-                fields.fields["fields[quantity]"] = quantity
-                fields.fields["fields[quantity2]"] = quantity2
+                # GPT and Grok nodes have no quantity field at all: adding one
+                # there would send a field FunPay does not know.
+                if "fields[quantity]" in fields.fields:
+                    fields.fields["fields[quantity]"] = quantity
+                    fields.fields["fields[quantity2]"] = quantity2
             else:
                 # New node: take its own blank form, so quantity options and
                 # extra fields match what FunPay expects there.
@@ -368,7 +383,7 @@ def delivery_text(template: str, tokens: str) -> str:
 def section_variants(title: str, volume: float) -> list[str]:
     quantity, quantity2 = quantity_fields(volume)
     if quantity == "Другое количество":
-        tail = f"{quantity}, {quantity2}кк токенов, Без захода на аккаунт"
+        tail = f"{quantity}, {quantity_label(quantity2)}кк токенов, Без захода на аккаунт"
     else:
         tail = f"{quantity}, Без захода на аккаунт"
     return [title, f"{title}, {tail}"]

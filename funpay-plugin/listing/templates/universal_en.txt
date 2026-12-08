@@ -7,7 +7,7 @@
 ✦ Uncensored models and much more!
 
 ✅ AFTER PURCHASE YOU RECEIVE:
-✧ 🔑 An API key with {TOKENS} tokens
+✧ 🔑 An API key with {TOKENS} tokens{UNIT_NOTE}
 ✦ 📖 A detailed guide to connection and setup
 ✧ 🗃️ A personal dashboard with balance and request history
 ✦ 🔓 Compatibility with popular AI clients
