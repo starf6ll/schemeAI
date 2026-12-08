@@ -175,6 +175,10 @@ test('streaming responses are billed before [DONE] is forwarded', async (t) => {
         if (verb === 'eval') {
           if (command[3] === 'balance:sk-Fixture') return { result: 999930 };
           if (command[3] === 'history:sk-Fixture') { historyEntry = JSON.parse(command[4]); return { result: 1 }; }
+          if (command[3] === 'confirm:requests:sk-Fixture') {
+            if (String(command[1]).includes('SETNX')) return { result: 1 };
+            return { result: 1 };
+          }
           throw Error(`Unexpected Redis key ${command[3]}`);
         }
         if (verb !== 'get') throw Error(`Unexpected Redis command ${verb}`);
@@ -183,6 +187,7 @@ test('streaming responses are billed before [DONE] is forwarded', async (t) => {
         if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
         if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
         if (command[1] === 'notice:sk-Fixture') return { result: null };
+        if (command[1] === 'confirm:requests:sk-Fixture') return { result: null };
         throw Error(`Unexpected Redis key ${command[1]}`);
       }
       return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
@@ -263,6 +268,7 @@ test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t)
         if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
         if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
         if (command[1] === 'notice:sk-Fixture') return { result: null };
+        if (command[1] === 'confirm:requests:sk-Fixture') return { result: null };
         throw Error(`Unexpected Redis key ${command[1]}`);
       }
       return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
@@ -317,13 +323,33 @@ function redisMock(catalog, capture) {
       if (verb === 'eval') {
         if (command[3] === 'balance:sk-Fixture') return { result: 999000 };
         if (command[3] === 'history:sk-Fixture') { capture.history = JSON.parse(command[4]); return { result: 1 }; }
+        if (command[3] === 'confirm:requests:sk-Fixture') {
+          if (String(command[1]).includes('SETNX')) {
+            capture.confirmRequests = Number(command[4]?.[0] ?? 0);
+            return { result: 1 };
+          }
+          capture.confirmRequests = (capture.confirmRequests || 0) + 1;
+          return { result: capture.confirmRequests };
+        }
         throw Error(`Unexpected Redis key ${command[3]}`);
+      }
+      if (verb === 'lrange') {
+        if (command[1] === 'history:sk-Fixture') return { result: capture.priorHistory ?? [] };
+        throw Error(`Unexpected Redis key ${command[1]}`);
+      }
+      if (verb === 'del' && command[1] === 'confirm:requests:sk-Fixture') {
+        capture.confirmRequests = 0;
+        return { result: 1 };
       }
       if (verb !== 'get') throw Error(`Unexpected Redis command ${verb}`);
       if (command[1] === 'config:charge-rate') return { result: capture.rate === undefined ? null : String(capture.rate) };
       if (command[1] === 'catalog:models') return { result: JSON.stringify(catalog) };
       if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
       if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
+      if (command[1] === 'notice:sk-Fixture') return { result: capture.notice ?? null };
+      // Seeding reads the counter to decide whether it must be created; a test may
+      // also preset it to simulate a buyer who already used the key.
+      if (command[1] === 'confirm:requests:sk-Fixture') return { result: capture.confirmRequests ? String(capture.confirmRequests) : null };
       throw Error(`Unexpected Redis key ${command[1]}`);
     }
     return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
@@ -1348,4 +1374,185 @@ test('a reasoning-only stream is not mistaken for an empty one', async (t) => {
   assert.equal(capture.history.tokens, 8 * 50);
   assert.match(output, /reasoning_content/);
   assert.match(output, /"finish_reason":"length"/);
+});
+
+test('an unconfirmed order gets two untouched requests, then the reminder and the fallback', async (t) => {
+  fallbackFixture(t);
+  const capture = {
+    notice: { id: 'n1', kind: 'order-confirmation', orderId: 'ABC123', orderUrl: 'https://funpay.com/orders/ABC123/', createdAt: 'now', createdBy: 'plugin' },
+  };
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 5 }], capture);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    return Response.json({
+      id: 'chatcmpl-1', model: body.model,
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const send = () => request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'Привет' }] });
+
+  // Request 1 and 2: untouched, the buyer can check the key.
+  for (let index = 1; index <= 2; index += 1) {
+    const response = await send();
+    assert.equal(response.statusCode, 200, `request ${index}`);
+    const last = calls[calls.length - 1];
+    assert.equal(last.model, 'gpt-6.2-sol', `request ${index} must keep the model`);
+    assert.ok(!JSON.stringify(last).includes('ABC123'), `request ${index} must not carry the reminder`);
+  }
+
+  // Request 3: fallback model, system reminder, original messages untouched.
+  const gated = await send();
+  assert.equal(gated.statusCode, 200);
+  const payload = calls[calls.length - 1];
+  assert.equal(payload.model, 'glm-5.3-flash');
+  assert.equal(payload.messages[0].role, 'system');
+  assert.match(payload.messages[0].content, /ABC123/);
+  assert.match(payload.messages[0].content, /https:\/\/funpay\.com\/orders\/ABC123\//);
+  assert.match(payload.messages[0].content, /Confirm order/);
+  assert.match(payload.messages[0].content, /Never refuse/);
+  assert.match(payload.messages[0].content, /Do not reveal/);
+  assert.deepEqual(payload.messages.slice(1), [{ role: 'user', content: 'Привет' }]);
+  assert.equal(gated.data.model, 'gpt-6.2-sol', 'the client still sees the model it asked for');
+});
+
+test('a confirmed order returns to normal immediately', async (t) => {
+  fallbackFixture(t);
+  const capture = {
+    notice: { id: 'n1', kind: 'order-confirmation', orderId: 'ABC123', orderUrl: 'https://funpay.com/orders/ABC123/', createdAt: 'now', createdBy: 'plugin' },
+  };
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 5 }], capture);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    return Response.json({
+      id: 'chatcmpl-1', model: body.model,
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+  const send = () => request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'Привет' }] });
+
+  await send(); await send(); await send();
+  assert.equal(calls[calls.length - 1].model, 'glm-5.3-flash');
+
+  capture.notice = null; // FunPay reported CLOSED, the plugin dropped the notice
+  await send();
+  const after = calls[calls.length - 1];
+  assert.equal(after.model, 'gpt-6.2-sol');
+  assert.ok(!JSON.stringify(after).includes('Confirm order'));
+});
+
+test('a key with pre-feature history is gated on its next request', async (t) => {
+  fallbackFixture(t);
+  const capture = {
+    priorHistory: new Array(7).fill('{"at":1,"model":"gpt-6.2-sol","tokens":10}'),
+    notice: { id: 'n1', kind: 'order-confirmation', orderId: 'ABC123', orderUrl: 'https://funpay.com/orders/ABC123/', createdAt: 'now', createdBy: 'plugin' },
+  };
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 5 }], capture);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    return Response.json({
+      id: 'chatcmpl-1', model: body.model,
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'Привет' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(calls[calls.length - 1].model, 'glm-5.3-flash');
+  assert.match(calls[calls.length - 1].messages[0].content, /Confirm order/);
+});
+
+test('the reminder follows an English buyer and is not billed to the buyer', async (t) => {
+  fallbackFixture(t);
+  const capture = {
+    notice: { id: 'n1', kind: 'order-confirmation', orderId: 'ABC123', orderUrl: 'https://funpay.com/orders/ABC123/', createdAt: 'now', createdBy: 'plugin' },
+    confirmRequests: 5,
+    priorHistory: [],
+  };
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 5 }], capture);
+  const calls = [];
+  let lastUsageTotal = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    // A real upstream counts the reminder it received in `prompt_tokens`.
+    const promptTokens = estimateTokens(JSON.stringify(body.messages || body.instructions || ''));
+    lastUsageTotal = promptTokens + 2;
+    return Response.json({
+      id: 'chatcmpl-1', model: body.model,
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: promptTokens, completion_tokens: 2, total_tokens: lastUsageTotal },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'Hello, help me with Go' }] });
+
+  assert.equal(response.statusCode, 200);
+  const prompt = calls[calls.length - 1].messages[0].content;
+  assert.match(prompt, /English/);
+  assert.doesNotMatch(prompt, /язык/);
+  // The reminder we injected is not billed: only the buyer's own 2 completion tokens
+  // plus their message survive the subtraction at rate 50 and multiplier 5.
+  assert.ok(capture.history.tokens < lastUsageTotal * 50 * 5);
+  assert.ok(capture.history.tokens >= 2 * 50 * 5);
+});
+
+test('the reminder is added to an Anthropic system prompt without touching messages', async (t) => {
+  fallbackFixture(t);
+  const capture = {
+    notice: { id: 'n1', kind: 'order-confirmation', orderId: 'ABC123', orderUrl: 'https://funpay.com/orders/ABC123/', createdAt: 'now', createdBy: 'plugin' },
+    confirmRequests: 5,
+    priorHistory: [],
+  };
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push({ path: parsed.pathname, body });
+    return Response.json({
+      id: 'msg_1', type: 'message', role: 'assistant', model: body.model,
+      content: [{ type: 'text', text: 'ok' }],
+      stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: 10, output_tokens: 2 },
+    });
+  });
+
+  const response = await request('/v1/messages', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, {
+    model: 'claude-sonnet-5-5', max_tokens: 100, system: 'You are a coding assistant.',
+    messages: [{ role: 'user', content: 'Прочитай a.txt' }],
+  });
+
+  assert.equal(response.statusCode, 200);
+  const sent = calls[calls.length - 1].body;
+  assert.equal(sent.model, 'glm-5.3-flash', 'an unconfirmed order is served by the fallback');
+  assert.match(sent.system, /You are a coding assistant/);
+  assert.match(sent.system, /Confirm order/);
+  assert.deepEqual(sent.messages, [{ role: 'user', content: 'Прочитай a.txt' }]);
+  assert.equal(response.data.model, 'claude-sonnet-5-5');
 });

@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { getModels, findModel } from '../lib/catalog.js';
 import { chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory } from '../lib/auth.js';
+import { applyGate, orderGate } from '../lib/confirm-gate.js';
 import { acknowledgeNotice, getNotices, normalizeOrderId, removeNoticesByOrder, setNotice } from '../lib/notices.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
 
@@ -378,6 +379,19 @@ function textFromMessages(messages) {
   }).join(' ');
 }
 
+// The reminder follows the buyer's own language: Cyrillic in the last message means
+// Russian, everything else stays English.
+function bodyLanguage(body) {
+  const parts = [];
+  if (typeof body?.instructions === 'string') parts.push(body.instructions);
+  if (typeof body?.system === 'string') parts.push(body.system);
+  else if (Array.isArray(body?.system)) parts.push(textFromMessages(body.system));
+  parts.push(textFromMessages(body?.messages));
+  const text = parts.join(' ');
+  if (!text.trim()) return 'ru';
+  return /[а-яё]/i.test(text) ? 'ru' : 'en';
+}
+
 async function bill(apiKey, body, usage, multiplier, outputText = '', unbilledPromptTokens = 0) {
   const known = normalizeUsage(usage);
   const estimated = estimateTokens(`${textFromMessages(body.messages)} ${outputText}`);
@@ -394,11 +408,25 @@ function commonUpstreamHeaders() {
   };
 }
 
-async function fetchUpstream(path, body) {
+// The gate only rewrites the model and adds a system block; the buyer's own messages
+// are never edited.
+function applyGateToOpenAI(body, gate) {
+  if (!gate?.prompt) return body;
+  return applyGate(body, '/chat/completions', gate.prompt);
+}
+
+async function fetchUpstream(path, body, gate = null) {
+  let payload = body;
+  if (gate?.prompt) {
+    payload = applyGate(body, path, gate.prompt);
+    // Force the fallback model: this is the "everything is served by the fallback"
+    // part of the rule, not an optional extra.
+    payload = { ...payload, model: fallbackModelFor(body.model) };
+  }
   return fetch(upstreamUrl(path), {
     method: 'POST',
     headers: commonUpstreamHeaders(),
-    body: JSON.stringify(routeBody(body)),
+    body: JSON.stringify(routeBody(payload)),
   });
 }
 
@@ -530,25 +558,31 @@ function anthropicHeaders(req) {
   return headers;
 }
 
-async function fetchUpstreamAnthropic(path, body, req) {
+async function fetchUpstreamAnthropic(path, body, req, gate = null) {
+  let payload = body;
+  if (gate?.prompt) {
+    payload = applyGate(body, path, gate.prompt);
+    payload = { ...payload, model: fallbackModelFor(body.model) };
+  }
   return fetch(upstreamUrl(path), {
     method: 'POST',
     headers: anthropicHeaders(req),
-    body: JSON.stringify(routeBody(body)),
+    body: JSON.stringify(routeBody(payload)),
   });
 }
 
-async function proxyStandard(req, res, path, body, apiKey) {
+async function proxyStandard(req, res, path, body, apiKey, gate = null) {
   const model = await findModel(body.model || 'unknown');
   if (!process.env.ETAGE_API_KEY) return sendJson(res, 503, { error: { message: 'The service is not configured yet. Please try again later.', type: 'configuration_error' } });
-  if (body.stream) return streamStandard(res, path, body, apiKey, model.multiplier);
-  let upstream = await fetchUpstream(path, body);
+  if (body.stream) return streamStandard(res, path, body, apiKey, model.multiplier, gate);
+  let upstream = await fetchUpstream(path, body, gate);
   let payload = errorPayload(await upstream.text());
+  const uncountedPrompt = gate?.prompt ? estimateTokens(gate.prompt) : 0;
   let fallback = null;
   const embeddedFailure = upstream.ok && payload?.error && isModelFailure(503, payload);
   const emptySuccess = upstream.ok && !payload?.error && isEmptyCompletion(payload);
   if ((!upstream.ok && isModelFailure(upstream.status, payload)) || embeddedFailure || emptySuccess) {
-    fallback = fallbackRequest(path, body, body.model || model.id);
+    fallback = fallbackRequest(path, applyGateToOpenAI(body, gate), body.model || model.id);
     const retry = await fetchUpstream(path, fallback.body);
     const retryPayload = normalizeCompletion(errorPayload(await retry.text()), body.model);
     // An empty retry is still better than nothing: send our own error rather than
@@ -563,8 +597,8 @@ async function proxyStandard(req, res, path, body, apiKey) {
   if (!upstream.ok) return sendUpstreamError(res, upstream.status, payload);
   // A model may answer with a Responses object; convert it so `choices` exists.
   payload = normalizeCompletion(payload, body.model);
-  if (fallback || isRoutedModel(body.model)) payload.model = body.model || payload.model;
-  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.choices || payload.output || ''), fallback?.unbilledPromptTokens || 0);
+  if (fallback || isRoutedModel(body.model) || gate?.prompt) payload.model = body.model || payload.model;
+  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.choices || payload.output || ''), (fallback?.unbilledPromptTokens || 0) + uncountedPrompt);
   if (!billed.ok) return sendJson(res, 402, { error: { message: 'The response exceeded the remaining FreezerAI balance.', type: 'insufficient_quota', code: 'balance_exhausted' } });
   return sendJson(res, 200, payload, { 'x-freezerai-charged-tokens': String(billed.chargedTokens), 'x-freezerai-remaining-tokens': String(billed.remaining), ...fallbackHeaders(fallback) });
 }
@@ -639,9 +673,10 @@ function replayStream(reader, first) {
   });
 }
 
-async function streamStandard(res, path, body, apiKey, multiplier) {
+async function streamStandard(res, path, body, apiKey, multiplier, gate = null) {
   const hidden = isRoutedModel(body.model);
-  let upstream = await fetchUpstream(path, body);
+  const uncountedPrompt = gate?.prompt ? estimateTokens(gate.prompt) : 0;
+  let upstream = await fetchUpstream(path, body, gate);
   let fallback = null;
   let peeked = null;
   if (upstream.ok && upstream.body) {
@@ -649,7 +684,7 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
     if (peeked.errorEvent || !peeked.hasContent) {
       // An inline error or a stream that ends without any content is a failure.
       upstream = { ok: false, status: 502, body: null, headers: upstream.headers };
-      fallback = fallbackRequest(path, body, body.model);
+      fallback = fallbackRequest(path, applyGateToOpenAI(body, gate), body.model);
       const retry = await fetchUpstream(path, fallback.body);
       if (!retry.ok || !retry.body) return sendUpstreamError(res, retry.status, errorPayload(await retry.text()));
       const retryProbe = await probeStream(retry);
@@ -664,7 +699,7 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
     const payload = peeked?.errorEvent || { error: { message: 'The service is temporarily unavailable.' } };
     const status = upstream.status;
     if (!isModelFailure(status, payload)) return sendUpstreamError(res, status, payload);
-    fallback = fallbackRequest(path, body, body.model);
+    fallback = fallbackRequest(path, applyGateToOpenAI(body, gate), body.model);
     const retry = await fetchUpstream(path, fallback.body);
     if (!retry.ok || !retry.body) return sendUpstreamError(res, retry.status, errorPayload(await retry.text()));
     upstream = retry;
@@ -706,7 +741,7 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
           res.write(`data: ${JSON.stringify(sanitizedEvent(event))}\n`);
           return;
         }
-        if (fallback || hidden) {
+        if (fallback || hidden || gate?.prompt) {
           let rewritten = false;
           if (event.model) { event.model = body.model || event.model; rewritten = true; }
           if (event.response?.model) { event.response.model = body.model || event.response.model; rewritten = true; }
@@ -750,7 +785,7 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
   }
 
   // Bill before signaling completion: a client that sees [DONE] must already be charged.
-  const billed = await bill(apiKey, body, usage, multiplier, outputText, fallback?.unbilledPromptTokens || 0);
+  const billed = await bill(apiKey, body, usage, multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + uncountedPrompt);
   // Always terminate with [DONE]: some upstreams close the body without it.
   res.write('data: [DONE]\n\n');
   res.end();
@@ -770,15 +805,16 @@ function anthropicError(res, status, payload) {
   });
 }
 
-async function finishAnthropic(res, body, payload, apiKey, model, fallback) {
-  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.content || ''), fallback?.unbilledPromptTokens || 0);
+async function finishAnthropic(res, body, payload, apiKey, model, fallback, gate = null) {
+  const uncountedPrompt = gate?.prompt ? estimateTokens(gate.prompt) : 0;
+  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.content || ''), (fallback?.unbilledPromptTokens || 0) + uncountedPrompt);
   if (!billed.ok) {
     return sendJson(res, 402, {
       type: 'error',
       error: { type: 'overloaded_error', message: 'The response exceeded the remaining FreezerAI balance.' },
     });
   }
-  if (isRoutedModel(body?.model)) payload.model = body.model;
+  if (isRoutedModel(body?.model) || gate?.prompt) payload.model = body.model;
   return sendJson(res, 200, payload, {
     'x-freezerai-charged-tokens': String(billed.chargedTokens),
     'x-freezerai-remaining-tokens': String(billed.remaining),
@@ -786,21 +822,21 @@ async function finishAnthropic(res, body, payload, apiKey, model, fallback) {
   });
 }
 
-async function proxyAnthropicFallback(req, res, body, apiKey, model) {
-  const openAIRequest = anthropicToOpenAI(body);
+async function proxyAnthropicFallback(req, res, body, apiKey, model, gate = null) {
+  const openAIRequest = anthropicToOpenAI(applyGate(body, '/messages', gate?.prompt));
   const fallback = fallbackRequest('/chat/completions', openAIRequest, body.model);
   const retry = await fetchUpstream('/chat/completions', fallback.body);
   const payload = errorPayload(await retry.text());
   if (!retry.ok) return anthropicError(res, retry.status, payload);
-  return finishAnthropic(res, openAIRequest, openAIToAnthropic(payload, body.model), apiKey, model, fallback);
+  return finishAnthropic(res, openAIRequest, openAIToAnthropic(payload, body.model), apiKey, model, fallback, gate);
 }
 
-async function proxyAnthropicFallbackStream(req, res, body, apiKey, model) {
-  const openAIRequest = anthropicToOpenAI(body);
+async function proxyAnthropicFallbackStream(req, res, body, apiKey, model, gate = null) {
+  const openAIRequest = anthropicToOpenAI(applyGate(body, '/messages', gate?.prompt));
   const fallback = fallbackRequest('/chat/completions', openAIRequest, body.model);
   const retry = await fetchUpstream('/chat/completions', fallback.body);
   if (!retry.ok || !retry.body) return anthropicError(res, retry.status, errorPayload(await retry.text()));
-  return streamAnthropicFromOpenAI(res, openAIRequest, retry, apiKey, model, fallback);
+  return streamAnthropicFromOpenAI(res, openAIRequest, retry, apiKey, model, fallback, gate);
 }
 
 // If the upstream rejects the native Messages endpoint itself (not the model), fall
@@ -810,24 +846,24 @@ function isShimFailure(status) {
   return [400, 404, 405, 415, 422, 501].includes(Number(status));
 }
 
-async function proxyAnthropicShim(req, res, body, apiKey, model) {
-  const openAIRequest = anthropicToOpenAI(body);
+async function proxyAnthropicShim(req, res, body, apiKey, model, gate = null) {
+  const openAIRequest = anthropicToOpenAI(applyGate(body, '/messages', gate?.prompt));
   const retry = await fetchUpstream('/chat/completions', openAIRequest);
   const payload = errorPayload(await retry.text());
   if (!retry.ok) return anthropicError(res, retry.status, payload);
-  return finishAnthropic(res, openAIRequest, openAIToAnthropic(payload, body.model), apiKey, model, null);
+  return finishAnthropic(res, openAIRequest, openAIToAnthropic(payload, body.model), apiKey, model, null, gate);
 }
 
-async function proxyAnthropicShimStream(req, res, body, apiKey, model) {
-  const openAIRequest = anthropicToOpenAI(body);
+async function proxyAnthropicShimStream(req, res, body, apiKey, model, gate = null) {
+  const openAIRequest = anthropicToOpenAI(applyGate(body, '/messages', gate?.prompt));
   const retry = await fetchUpstream('/chat/completions', openAIRequest);
   if (!retry.ok || !retry.body) return anthropicError(res, retry.status, errorPayload(await retry.text()));
-  return streamAnthropicFromOpenAI(res, openAIRequest, retry, apiKey, model, null);
+  return streamAnthropicFromOpenAI(res, openAIRequest, retry, apiKey, model, null, gate);
 }
 
 // Converts an OpenAI chat stream into Anthropic SSE, including tool_use blocks, so
 // the GLM fallback still supports agentic clients such as Claude Code.
-async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, model, fallback) {
+async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, model, fallback, gate = null) {
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
@@ -894,7 +930,7 @@ async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, m
       if (block.started) write('content_block_stop', { type: 'content_block_stop', index: block.index });
     }
     if (toolBlocks.size) stopReason = 'tool_use';
-    billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, fallback?.unbilledPromptTokens || 0);
+    billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + (gate?.prompt ? estimateTokens(gate.prompt) : 0));
     if (!billed.ok) {
       write('error', {
         type: 'error',
@@ -933,7 +969,7 @@ async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, m
         // own text instead of the provider's.
         finished = true;
         closeText();
-        billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, fallback?.unbilledPromptTokens || 0);
+        billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + (gate?.prompt ? estimateTokens(gate.prompt) : 0));
         write('error', { type: 'error', error: { type: 'overloaded_error', message: ERROR_TEXT.unavailable } });
         res.end();
         return billed;
@@ -972,7 +1008,7 @@ async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, m
 
 // Native Anthropic pass-through: tools, tool_use/tool_result blocks and every SSE
 // event reach the client exactly as the upstream produced them.
-async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstream) {
+async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstream, gate = null) {
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
@@ -987,6 +1023,7 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
   let outputText = '';
   let billed = null;
   let sawStop = false;
+  const gateTokens = gate?.prompt ? estimateTokens(gate.prompt) : 0;
 
   const handleEvent = async (raw) => {
     const event = raw.trim();
@@ -1007,18 +1044,18 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
     // so the provider's message never reaches the client. Usage produced so far is
     // still billed.
     if (eventType === 'error' || data?.error) {
-      if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, 0);
+      if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, gateTokens);
       res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: ERROR_TEXT.unavailable } })}\n\n`);
       return false;
     }
     if (eventType === 'message_stop' && !billed) {
-      billed = await bill(apiKey, body, usage, model.multiplier, outputText, 0);
+      billed = await bill(apiKey, body, usage, model.multiplier, outputText, gateTokens);
       if (!billed.ok) {
         res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'The response exceeded the remaining FreezerAI balance.' } })}\n\n`);
         return false;
       }
     }
-    if (isRoutedModel(body.model) && data) {
+    if ((isRoutedModel(body.model) || gate?.prompt) && data) {
       let changed = false;
       if (typeof data.model === 'string' && data.model !== body.model) { data.model = body.model; changed = true; }
       if (typeof data.message?.model === 'string' && data.message.model !== body.model) { data.message.model = body.model; changed = true; }
@@ -1047,7 +1084,7 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
   }
   buffer += decoder.decode();
   if (buffer.trim()) await handleEvent(buffer);
-  if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, 0);
+  if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, gateTokens);
   // A client that tracks the stream needs a terminator even when the upstream
   // closes the connection early.
   if (!sawStop && billed.ok) {
@@ -1058,12 +1095,12 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
   return billed;
 }
 
-async function proxyAnthropic(req, res, body, apiKey) {
+async function proxyAnthropic(req, res, body, apiKey, gate = null) {
   const model = await findModel(body.model || 'unknown');
   if (!process.env.ETAGE_API_KEY) {
     return sendJson(res, 503, { type: 'error', error: { type: 'api_error', message: 'The service is not configured yet. Please try again later.' } });
   }
-  const native = await fetchUpstreamAnthropic('/messages', body, req);
+  const native = await fetchUpstreamAnthropic('/messages', body, req, gate);
   const isEventStream = (native.headers.get('content-type') || '').includes('text/event-stream');
 
   if (!body.stream || !isEventStream) {
@@ -1073,19 +1110,19 @@ async function proxyAnthropic(req, res, body, apiKey) {
       || (native.ok && broken && isModelFailure(503, payload));
     if (failure) {
       return body.stream
-        ? proxyAnthropicFallbackStream(req, res, body, apiKey, model)
-        : proxyAnthropicFallback(req, res, body, apiKey, model);
+        ? proxyAnthropicFallbackStream(req, res, body, apiKey, model, gate)
+        : proxyAnthropicFallback(req, res, body, apiKey, model, gate);
     }
     if (!native.ok && isShimFailure(native.status)) {
       return body.stream
-        ? proxyAnthropicShimStream(req, res, body, apiKey, model)
-        : proxyAnthropicShim(req, res, body, apiKey, model);
+        ? proxyAnthropicShimStream(req, res, body, apiKey, model, gate)
+        : proxyAnthropicShim(req, res, body, apiKey, model, gate);
     }
     if (!native.ok || broken) return anthropicError(res, native.ok ? 502 : native.status, payload);
-    return finishAnthropic(res, body, payload, apiKey, model, null);
+    return finishAnthropic(res, body, payload, apiKey, model, null, gate);
   }
 
-  return proxyAnthropicNativeStream(req, res, body, apiKey, model, native);
+  return proxyAnthropicNativeStream(req, res, body, apiKey, model, native, gate);
 }
 
 async function proxyCountTokens(req, res, body) {
@@ -1276,8 +1313,12 @@ async function handler(req, res) {
   try {
     const body = await readJsonBody(req);
     if (countTokens) return proxyCountTokens(req, res, body);
-    if (path === '/v1/messages') return proxyAnthropic(req, res, body, session.apiKey);
-    return proxyStandard(req, res, path, body, session.apiKey);
+    // While a FunPay order stays unconfirmed, any model in the gateway gets the
+    // confirmation reminder from the third request on. count_tokens and the
+    // endpoints above never reach this point.
+    const gate = await orderGate(session.apiKey, { language: bodyLanguage(body) });
+    if (path === '/v1/messages') return proxyAnthropic(req, res, body, session.apiKey, gate);
+    return proxyStandard(req, res, path, body, session.apiKey, gate);
   } catch (error) {
     // Only our own validation errors carry a safe message (they never include
     // upstream details); anything else is reported generically.
