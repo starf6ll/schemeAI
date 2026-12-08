@@ -127,7 +127,8 @@ def live_lot_ids(lots_path: Path | None) -> dict[tuple[str, float], int]:
         return {}
     data = json.loads(lots_path.read_text(encoding="utf-8"))
     volume_re = re.compile(r"(\d+(?:[.,]\d+)?)\s*(МЛН|МЛРД)", re.IGNORECASE)
-    result = {}
+    result: dict[tuple[str, float], int] = {}
+    is_active: dict[tuple[str, float], bool] = {}
     for lot in data["lots"]:
         title = lot["title"]
         family = family_of(title)
@@ -139,7 +140,22 @@ def live_lot_ids(lots_path: Path | None) -> dict[tuple[str, float], int]:
         millions = float(match.group(1).replace(",", "."))
         if match.group(2).upper() == "МЛРД":
             millions *= 1000
-        result[(family, vol_key(millions))] = int(lot["id"])
+        key = (family, vol_key(millions))
+        active = bool(lot.get("active", True))
+
+        if key not in result:
+            result[key] = int(lot["id"])
+            is_active[key] = active
+            continue
+        # A hidden duplicate can share the title of a live lot. Never let it
+        # steal the id: buyers can only open the active one.
+        if is_active[key] and not active:
+            continue
+        if active and not is_active[key]:
+            result[key] = int(lot["id"])
+            is_active[key] = active
+            continue
+        result[key] = min(result[key], int(lot["id"]))
     return result
 
 
