@@ -1298,3 +1298,54 @@ test('a Responses object on chat completions is converted to choices', async (t)
   assert.equal(response.data.model, 'gpt-6-sol');
   assert.equal(response.headers['x-freezerai-fallback'], undefined);
 });
+
+test('a stream closed without finish_reason still ends with a terminal chunk', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'glm-5.3-flash', name: 'GLM 5.3 Flash', multiplier: 1 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    // Content, then the connection just closes: no finish_reason, no [DONE].
+    const chunks = [
+      'data: {"model":"glm-5.3-flash","choices":[{"delta":{"content":"Привет"}}]}\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'glm-5.3-flash', stream: true, messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(res.statusCode, 200);
+  assert.match(output, /"content":"Привет"/);
+  assert.match(output, /"finish_reason":"stop"/);
+  assert.match(output, /data: \[DONE\]/);
+});
+
+test('a reasoning-only stream is not mistaken for an empty one', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'glm-5.3-flash', name: 'GLM 5.3 Flash', multiplier: 1 }], capture);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push(body.model);
+    const chunks = [
+      'data: {"choices":[{"delta":{"reasoning_content":"Думаю"}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}\n\n',
+      'data: [DONE]\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'glm-5.3-flash', stream: true, messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(calls, ['glm-5.3-flash'], 'a reasoning-only answer must not trigger the fallback');
+  assert.equal(capture.history.tokens, 8 * 50);
+  assert.match(output, /reasoning_content/);
+  assert.match(output, /"finish_reason":"length"/);
+});

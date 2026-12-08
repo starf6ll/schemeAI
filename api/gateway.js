@@ -571,15 +571,16 @@ async function proxyStandard(req, res, path, body, apiKey) {
 
 // A 200 response can still be useless: some upstreams open the SSE stream and then
 // send one error event, or finish immediately with no content and zero tokens. Read
-// ahead until the first real content (or an error) appears, so those cases can be
-// retried on the fallback. The client loses no latency: a streaming client is
-// waiting for that first token anyway.
+// ahead until the first real output (or an error) appears, so those cases can be
+// retried on the fallback. A streaming client is waiting for that first token
+// anyway, so nothing is lost.
 async function probeStream(upstream) {
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
   let text = '';
   let errorEvent = null;
   let hasContent = false;
+  let completionTokens = 0;
   while (!hasContent && !errorEvent) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -591,8 +592,19 @@ async function probeStream(upstream) {
       let event = null;
       try { event = JSON.parse(raw); } catch { continue; }
       if (event?.error) { errorEvent = event; break; }
+      const usage = normalizeUsage(event?.usage);
+      if (usage) completionTokens = Math.max(completionTokens, usage.output_tokens || 0);
+      if (event?.usage?.completion_tokens_details?.reasoning_tokens) {
+        completionTokens = Math.max(completionTokens, Number(event.usage.completion_tokens_details.reasoning_tokens) || 0);
+      }
       const choice = event?.choices?.[0] || {};
-      if (choice.delta?.content || (Array.isArray(choice.delta?.tool_calls) && choice.delta.tool_calls.length)) {
+      const delta = choice.delta || {};
+      // Reasoning models stream `reasoning_content` long before any visible text.
+      // It is real output, so the stream must not be treated as empty.
+      if ((typeof delta.content === 'string' && delta.content)
+        || (typeof delta.reasoning_content === 'string' && delta.reasoning_content)
+        || (typeof delta.reasoning === 'string' && delta.reasoning)
+        || (Array.isArray(delta.tool_calls) && delta.tool_calls.length)) {
         hasContent = true;
         break;
       }
@@ -601,7 +613,9 @@ async function probeStream(upstream) {
     if (text.length > 256 * 1024) break;
   }
   if (errorEvent) return { errorEvent, hasContent: false, body: null };
-  return { errorEvent: null, hasContent, body: replayStream(reader, text) };
+  // Tokens billed means the model did work: a truncated reasoning-only answer is a
+  // real answer, not an empty one to retry.
+  return { errorEvent: null, hasContent: hasContent || completionTokens > 0, body: replayStream(reader, text) };
 }
 
 function replayStream(reader, first) {
@@ -669,19 +683,23 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
   let buffer = '';
   let usage = null;
   let outputText = '';
-  let sawDone = false;
+  let sawFinish = false;
+  let lastChunk = null;
 
   const forward = (line) => {
     if (line.startsWith('data:') && line.includes('[DONE]')) {
-      sawDone = true;
       return;
     }
     if (line.startsWith('data:')) {
       try {
         const event = JSON.parse(line.slice(5).trim());
         usage = mergeUsage(usage, usageFromEvent(event));
-        const delta = event.choices?.[0]?.delta?.content;
-        if (typeof delta === 'string') outputText += delta;
+        const choice = event.choices?.[0] || {};
+        const delta = choice.delta || {};
+        const visible = typeof delta.content === 'string' ? delta.content : '';
+        if (visible) outputText += visible;
+        if (choice.finish_reason) sawFinish = true;
+        if (event.choices?.length) lastChunk = event;
         // An upstream error can arrive inside a 200 stream. Replace its text so
         // nothing from the provider reaches the client.
         if (event.error) {
@@ -715,9 +733,26 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
   buffer += decoder.decode();
   if (buffer) forward(buffer);
 
+  // Clients such as OpenCode abort when a stream ends without a chunk that carries
+  // finish_reason. The upstream sometimes closes the stream right after content,
+  // so a terminal chunk is always written.
+  if (!sawFinish) {
+    const id = lastChunk?.id || `chatcmpl_${Date.now()}`;
+    const created = Number(lastChunk?.created) || Math.floor(Date.now() / 1000);
+    res.write(`data: ${JSON.stringify({
+      id,
+      object: 'chat.completion.chunk',
+      created,
+      model: body.model || lastChunk?.model || 'unknown',
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+      ...(usage ? { usage } : {}),
+    })}\n\n`);
+  }
+
   // Bill before signaling completion: a client that sees [DONE] must already be charged.
   const billed = await bill(apiKey, body, usage, multiplier, outputText, fallback?.unbilledPromptTokens || 0);
-  if (sawDone) res.write('data: [DONE]\n\n');
+  // Always terminate with [DONE]: some upstreams close the body without it.
+  res.write('data: [DONE]\n\n');
   res.end();
   return billed;
 }
@@ -951,6 +986,7 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
   let usage = null;
   let outputText = '';
   let billed = null;
+  let sawStop = false;
 
   const handleEvent = async (raw) => {
     const event = raw.trim();
@@ -966,6 +1002,7 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
     const eventType = data?.type || type;
     usage = mergeUsage(usage, usageFromEvent(data));
     if (typeof data?.delta?.text === 'string') outputText += data.delta.text;
+    if (eventType === 'message_stop' || eventType === 'message_delta' && data?.delta?.stop_reason) sawStop = true;
     // Native event names and payloads pass through, but an error event is rewritten
     // so the provider's message never reaches the client. Usage produced so far is
     // still billed.
@@ -1011,6 +1048,12 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
   buffer += decoder.decode();
   if (buffer.trim()) await handleEvent(buffer);
   if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, 0);
+  // A client that tracks the stream needs a terminator even when the upstream
+  // closes the connection early.
+  if (!sawStop && billed.ok) {
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: billed.usage?.output_tokens || 0 } })}\n\n`);
+    res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+  }
   res.end();
   return billed;
 }
