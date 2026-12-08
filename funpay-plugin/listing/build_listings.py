@@ -26,6 +26,18 @@ EXISTING_VOLUMES = [1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 35, 40, 45, 50, 100
 NEW_VOLUMES = [1.5, 150, 200, 250, 300, 400, 500, 600, 800, 1000]
 VOLUMES = [1, 1.5, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 35, 40, 45, 50, 100, 150, 200, 250, 300, 400, 500, 600, 800, 1000]
 
+# FunPay caps how many offers a seller may keep in some subcategories (20 is
+# the usual ceiling). Cursor (3736) refuses the 21st with «Много предложений в
+# разделе «Услуги»», Gemini (4615) with «...в разделе «Токены»», so both ladders
+# stop at 200M. OpenCode (4752) accepts all 27.
+VOLUME_CAP = {"cursor": 20, "gemini": 20}
+
+
+def volumes_for(family: str) -> list[float]:
+    cap = VOLUME_CAP.get(family)
+    return VOLUMES[:cap] if cap else VOLUMES
+
+
 # Live prices, taken from the 68-lot snapshot. New tiers follow the same rule
 # the live ladder already uses: price = ceil(millions / 2) in euro.
 LIVE_PRICES = {1: 1, 2: 1, 3: 2, 4: 2, 5: 3, 6: 3, 8: 4, 10: 5, 15: 8, 20: 10,
@@ -57,6 +69,33 @@ FAMILIES = {
         "models": "Grok 4.7",
         "models_en": "Grok 4.7",
     },
+    "opencode": {
+        "emoji": "🌺",
+        "models": "GPT-6.2 ✦ Fable 5.2 ✦ Opus 5.5",
+        "models_en": "GPT-6.2 ✦ Fable 5.2 ✦ Opus 5.5",
+    },
+    "cursor": {
+        "emoji": "🌺",
+        "models": "GPT-6.2 ✦ Fable 5.2 ✦ Opus 5.5",
+        "models_en": "GPT-6.2 ✦ Fable 5.2 ✦ Opus 5.5",
+    },
+    "gemini": {
+        "emoji": "💠",
+        "models": "Gemini 4 Neon",
+        "models_en": "Gemini 4 Neon",
+    },
+}
+
+# FunPay subcategory each family lives in. The title alone cannot tell OpenCode
+# from Cursor (same emoji and model list), so ids are mapped by node.
+NODES = {
+    "claude": 4234,
+    "gpt": 4448,
+    "glm": 4676,
+    "grok": 4629,
+    "opencode": 4752,
+    "cursor": 3736,
+    "gemini": 4615,
 }
 
 
@@ -127,11 +166,15 @@ def live_lot_ids(lots_path: Path | None) -> dict[tuple[str, float], int]:
         return {}
     data = json.loads(lots_path.read_text(encoding="utf-8"))
     volume_re = re.compile(r"(\d+(?:[.,]\d+)?)\s*(МЛН|МЛРД)", re.IGNORECASE)
+    node_family = {node: family for family, node in NODES.items()}
     result: dict[tuple[str, float], int] = {}
     is_active: dict[tuple[str, float], bool] = {}
     for lot in data["lots"]:
         title = lot["title"]
-        family = family_of(title)
+        node = lot.get("node")
+        family = node_family.get(int(node)) if node else None
+        if not family:
+            family = family_of(title)
         if not family:
             continue
         match = volume_re.search(title[:80])
@@ -181,7 +224,7 @@ def build(lots_path: Path | None) -> dict:
 
     lots = []
     for family, meta in FAMILIES.items():
-        for millions in VOLUMES:
+        for millions in volumes_for(family):
             title_text_ru = title_ru(millions, meta["emoji"], meta["models"])
             title_text_en = title_en(millions, meta["emoji"], meta["models_en"])
 
@@ -193,6 +236,7 @@ def build(lots_path: Path | None) -> dict:
                 action = "create"
             lots.append({
                 "family": family,
+                "node": NODES[family],
                 "volume_m": millions,
                 "price": price_for(millions),
                 "currency": "EUR",

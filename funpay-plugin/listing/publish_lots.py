@@ -36,6 +36,9 @@ STATE_PATH = OUT / "publish_state.json"
 KEYS_PER_LOT = 200
 SOURCE_LOT = {"claude": 84201001, "gpt": 84192728, "glm": 84380329, "grok": 84380371}
 
+sys.path.insert(0, str(HERE))
+from build_listings import NODES  # noqa: E402  (single source of truth for nodes)
+
 
 # --------------------------------------------------------------------------- #
 # state
@@ -167,33 +170,76 @@ def quantity_fields(volume: float) -> tuple[str, str]:
 
 def phase_images(state: dict, spec: dict) -> None:
     acc = account()
-    pending = [l for l in spec["lots"]
-               if l["family"] == "claude" and l["image"]
-               and l["image"] not in state["images"]]
-    for lot in pending:
-        path = OUT / "infographics" / lot["image"]
+    pending = []
+    seen = set()
+    for lot in spec["lots"]:
+        name = lot.get("image")
+        if not name or name in state["images"] or name in seen:
+            continue
+        seen.add(name)
+        pending.append(name)
+    for name in pending:
+        path = OUT / "infographics" / name
         if not path.exists():
             raise FileNotFoundError(path)
         image_id = acc.upload_image(str(path), type_="offer")
-        state["images"][lot["image"]] = int(image_id)
+        state["images"][name] = int(image_id)
         save_state(state)
-        print(f"  uploaded {lot['image']} -> {image_id}")
+        print(f"  uploaded {name} -> {image_id}")
         time.sleep(1.2)
+
+
+def form_fields(acc, node: int) -> tuple[dict, dict[str, list[str]]]:
+    """Read the blank 'new offer' form of a node.
+
+    FunPayAPI's own parser expects a filled price and fails on an empty form, so
+    the raw fields are read here: every input/textarea plus select options.
+    """
+    from bs4 import BeautifulSoup
+
+    resp = acc.method("get", f"lots/offerEdit?node={node}", {"accept": "text/html"}, {})
+    bs = BeautifulSoup(resp.content.decode(), "lxml")
+    form = bs.find("form", class_="form-offer-editor")
+    if form is None:
+        lead = bs.find("p", class_="lead")
+        raise RuntimeError(f"node {node}: no offer form ({lead.text.strip() if lead else '?'})")
+
+    raw = {i["name"]: (i.get("value") or "") for i in form.find_all("input") if i.get("name")}
+    raw.update({t["name"]: (t.text or "") for t in form.find_all("textarea") if t.get("name")})
+    selects: dict[str, list[str]] = {}
+    for select in form.find_all("select"):
+        name = select.get("name")
+        if not name:
+            continue
+        options = [o.get("value") or "" for o in select.find_all("option")]
+        selects[name] = [value for value in options if value]
+        chosen = select.find("option", selected=True)
+        raw[name] = (chosen.get("value") or "") if chosen else ""
+    return raw, selects
+
+
+def pick_quantity(selects: dict[str, list[str]], volume: float) -> tuple[str, str]:
+    """Match the volume against the node's own dropdown, else free text."""
+    options = selects.get("fields[quantity]") or []
+    if not options:
+        return "", ""
+    label = f"{volume:g}".replace(".", ",")
+    exact = f"{label}кк токенов"
+    if exact in options:
+        return exact, ""
+    return "Другое количество", label
 
 
 def phase_create(state: dict, spec: dict, limit: int | None = None) -> None:
     acc = account()
+    from FunPayAPI import types as fp_types
 
-    def snapshot() -> list[dict]:
-        """Live lots per family node — used to recover the id of a freshly created lot."""
-        nodes = {"claude": 4234, "gpt": 4448, "glm": 4676, "grok": 4629}
-        result = []
-        for family, node in nodes.items():
-            for lot in acc.get_my_subcategory_lots(node):
-                result.append({"family": family, "text": str(lot.description or "").strip(),
-                               "id": int(lot.id), "price": lot.price,
-                               "active": lot.active, "amount": lot.amount})
-        return result
+    def node_lots(family: str, node: int) -> list[dict]:
+        """Live lots of one node. Kept per node: two families can share a title."""
+        return [{"family": family, "text": str(lot.description or "").strip(),
+                 "id": int(lot.id), "price": lot.price,
+                 "active": lot.active, "amount": lot.amount}
+                for lot in acc.get_my_subcategory_lots(node)]
 
     def find(live: list[dict], family: str, title: str):
         # FunPay appends the lot's extra fields to the short description, so match by prefix.
@@ -201,7 +247,6 @@ def phase_create(state: dict, spec: dict, limit: int | None = None) -> None:
                 if item["family"] == family and item["text"].startswith(title.strip())]
         return max(hits, key=lambda item: len(item["text"])) if hits else None
 
-    before = snapshot()
     done = 0
     for lot in spec["lots"]:
         key = f"{lot['family']}:{lot['volume_m']:g}"
@@ -213,7 +258,9 @@ def phase_create(state: dict, spec: dict, limit: int | None = None) -> None:
             print("  limit reached, stopping")
             return
 
-        existing = find(before, lot["family"], lot["title_ru"])
+        family, node = lot["family"], lot["node"]
+        before = node_lots(family, node)
+        existing = find(before, family, lot["title_ru"])
         if existing:
             state["lots"][key] = {
                 "action": lot["action"], "lot_id": existing["id"],
@@ -224,10 +271,30 @@ def phase_create(state: dict, spec: dict, limit: int | None = None) -> None:
             print(f"  reuse  {key:16} id={existing['id']} (already live)")
             continue
 
-        quantity, quantity2 = quantity_fields(lot["volume_m"])
         if lot["action"] == "create":
-            fields = acc.get_lot_fields(SOURCE_LOT[lot["family"]])
-            fields.lot_id = 0
+            if family in SOURCE_LOT:
+                # Clone a sibling's form so the node keeps its own field set.
+                fields = acc.get_lot_fields(SOURCE_LOT[family])
+                fields.lot_id = 0
+                fields.active = False
+                quantity, quantity2 = quantity_fields(lot["volume_m"])
+                fields.fields["fields[quantity]"] = quantity
+                fields.fields["fields[quantity2]"] = quantity2
+            else:
+                # New node: take its own blank form, so quantity options and
+                # extra fields match what FunPay expects there.
+                raw, selects = form_fields(acc, node)
+                fields = fp_types.LotFields(0, raw)
+                quantity, quantity2 = pick_quantity(selects, lot["volume_m"])
+                if "fields[quantity]" in fields.fields:
+                    fields.fields["fields[quantity]"] = quantity
+                    fields.fields["fields[quantity2]"] = quantity2
+                if "fields[method]" in fields.fields:
+                    fields.fields["fields[method]"] = "Без захода на аккаунт"
+            if "amount" in fields.fields:
+                fields._amount = KEYS_PER_LOT
+            if "auto_delivery" in fields.fields:
+                fields.auto_delivery = False
             fields.active = False
             time.sleep(1.0)
         else:
@@ -239,9 +306,6 @@ def phase_create(state: dict, spec: dict, limit: int | None = None) -> None:
         fields.description_ru = lot["desc_ru"]
         fields.description_en = lot["desc_en"]
         fields.price = lot["price"]
-        fields._amount = KEYS_PER_LOT
-        fields.fields["fields[quantity]"] = quantity
-        fields.fields["fields[quantity2]"] = quantity2
         if lot["image"] and lot["image"] in state["images"]:
             fields.images = [state["images"][lot["image"]]]
 
@@ -252,11 +316,10 @@ def phase_create(state: dict, spec: dict, limit: int | None = None) -> None:
             # The seller's lot list is cached for a few seconds, so poll it.
             for _ in range(6):
                 time.sleep(4)
-                after = snapshot()
-                found = find(after, lot["family"], lot["title_ru"])
+                after = node_lots(family, node)
+                found = find(after, family, lot["title_ru"])
                 if found:
                     lot_id = found["id"]
-                    before = after
                     break
             if lot_id is None:
                 print(f"  WARN  {key}: saved, id not found yet — recover it with 'python publish_lots.py sync'")
@@ -264,6 +327,7 @@ def phase_create(state: dict, spec: dict, limit: int | None = None) -> None:
         state["lots"][key] = {
             "action": lot["action"], "lot_id": lot_id,
             "title_ru": lot["title_ru"], "price": lot["price"],
+            "active": False,
         }
         save_state(state)
         done += 1
@@ -271,16 +335,17 @@ def phase_create(state: dict, spec: dict, limit: int | None = None) -> None:
         time.sleep(2.5)
 
 
+
 def phase_activate(state: dict, spec: dict) -> None:
+    """Switch on every lot that was created for this batch (state knows which)."""
     acc = account()
-    for lot in spec["lots"]:
-        if lot["action"] != "create":
+    for key, info in list(state["lots"].items()):
+        if info.get("action") != "create" or info.get("active"):
             continue
-        key = f"{lot['family']}:{lot['volume_m']:g}"
-        info = state["lots"].get(key)
-        if not info or info.get("active"):
+        lot_id = info.get("lot_id")
+        if not lot_id:
+            print(f"  skip   {key:16} (no id yet)")
             continue
-        lot_id = info["lot_id"]
         fields = acc.get_lot_fields(lot_id)
         if fields.active:
             info["active"] = True
@@ -290,8 +355,9 @@ def phase_activate(state: dict, spec: dict) -> None:
         acc.save_lot(fields)
         info["active"] = True
         save_state(state)
-        print(f"  activated {key} id={lot_id}")
+        print(f"  activated {key:16} id={lot_id}")
         time.sleep(2.5)
+
 
 
 # --------------------------------------------------------------------------- #
@@ -419,10 +485,8 @@ def apply_lot(acc, lot: dict, images: dict) -> tuple[bool, str]:
     fields.description_ru = lot["desc_ru"]
     fields.description_en = lot["desc_en"]
     fields.price = lot["price"]
-    fields._amount = KEYS_PER_LOT
-    if "fields[quantity]" in fields.fields:
-        fields.fields["fields[quantity]"] = quantity
-        fields.fields["fields[quantity2]"] = quantity2
+    if "amount" in fields.fields:
+        fields._amount = KEYS_PER_LOT
     if wanted_image:
         fields.images = [wanted_image]
 
@@ -468,10 +532,26 @@ def phase_cfg_sync(state: dict, spec: dict) -> None:
 
     added = 0
     names = {}
+    failed = []
     for lot in spec["lots"]:
-        fields = acc.get_lot_fields(lot["lot_id"])
+        label = f"{lot['family']}:{lot['volume_m']:g}"
+        lot_id = lot["lot_id"] or (state["lots"].get(label) or {}).get("lot_id")
+        if not lot_id:
+            failed.append((label, None, "no lot id"))
+            print(f"  ERROR {label:16} no lot id")
+            continue
+        try:
+            fields = acc.get_lot_fields(lot_id)
+        except Exception as exc:
+            failed.append((label, lot_id, type(exc).__name__))
+            print(f"  ERROR {label:16} id={lot_id} {type(exc).__name__}")
+            time.sleep(5)
+            continue
+        time.sleep(0.7)
         name = live_section_name(fields, lot["title_ru"])
         names[(lot["family"], vol_key(lot["volume_m"]))] = name
+        if len(names) % 25 == 0:
+            print(f"  read {len(names)} lots...")
         if name in cfg.sections():
             continue
         tokens = f"{int(round(lot['volume_m'] * 1_000_000)):,}".replace(",", " ")
@@ -484,6 +564,12 @@ def phase_cfg_sync(state: dict, spec: dict) -> None:
         added += 1
 
     # Everything not needed by a live lot is dead weight and can mis-match later.
+    # Never prune on a partial read: one failed lot would delete its section.
+    if failed:
+        print(f"  ABORT: {len(failed)} lots could not be read, cfg left untouched")
+        for item in failed:
+            print("   ", item)
+        return
     needed = set(names.values())
     dead = [s for s in cfg.sections() if s not in needed]
     for name in dead:
@@ -494,12 +580,66 @@ def phase_cfg_sync(state: dict, spec: dict) -> None:
     print(f"  added {added} sections, pruned {len(dead)}, total {len(cfg.sections())}")
 
 
+def planned_section_name(lot: dict, selects: dict[str, list[str]]) -> str:
+    """The name FunPay will show for a lot created with these form options."""
+    parts = [lot["title_ru"].strip()]
+    quantity, quantity2 = pick_quantity(selects, lot["volume_m"])
+    if quantity:
+        if quantity == "Другое количество":
+            try:
+                rounded = int(float(quantity2.replace(",", ".")))
+            except ValueError:
+                rounded = 0
+            parts.append(f"Другое количество, {rounded}кк токенов")
+        else:
+            parts.append(quantity)
+    if "fields[method]" in selects:
+        parts.append("Без захода на аккаунт")
+    return ", ".join(parts)
+
+
+def phase_cfg_new(state: dict, spec: dict) -> None:
+    """Add auto-delivery sections for freshly created lots.
+
+    Reads only the three blank forms (cheap) and rebuilds the names FunPay will
+    glue on, instead of pulling all 189 live lots again.
+    """
+    acc = account()
+    backup_path = backup(CFG_PATH)
+    print("  backup:", backup_path.name)
+    cfg = read_cfg()
+    template = (HERE / "templates" / "delivery_ru.txt").read_text(encoding="utf-8").rstrip("\n")
+
+    selects_by_node: dict[int, dict[str, list[str]]] = {}
+    added = 0
+    for lot in spec["lots"]:
+        if lot["action"] != "create":
+            continue
+        node = lot["node"]
+        if node not in selects_by_node:
+            _, selects_by_node[node] = form_fields(acc, node)
+            time.sleep(1.0)
+        name = planned_section_name(lot, selects_by_node[node])
+        if name in cfg.sections():
+            continue
+        tokens = f"{int(round(lot['volume_m'] * 1_000_000)):,}".replace(",", " ")
+        cfg.add_section(name)
+        cfg.set(name, "response", delivery_text(template, tokens))
+        cfg.set(name, "productsFileName", lot["product_file"])
+        cfg.set(name, "disable", "0")
+        cfg.set(name, "disableAutoRestore", "1")
+        cfg.set(name, "disableAutoDisable", "1")
+        added += 1
+
+    write_cfg(cfg)
+    print(f"  added {added} sections, total {len(cfg.sections())}")
+
+
 def phase_prune(state: dict, spec: dict) -> None:
     """Drop sections that no live lot resolves to any more."""
     acc = account()
-    nodes = {"claude": 4234, "gpt": 4448, "glm": 4676, "grok": 4629}
     live = [str(l.description or "").strip()
-            for node in nodes.values() for l in acc.get_my_subcategory_lots(node)]
+            for node in NODES.values() for l in acc.get_my_subcategory_lots(node)]
 
     backup_path = backup(CFG_PATH)
     print("  backup:", backup_path.name)
@@ -531,9 +671,8 @@ def phase_prune(state: dict, spec: dict) -> None:
 def phase_sync(state: dict, spec: dict) -> None:
     """Fill in lot ids for lots that were saved but whose id was not seen yet."""
     acc = account()
-    nodes = {"claude": 4234, "gpt": 4448, "glm": 4676, "grok": 4629}
     live = []
-    for family, node in nodes.items():
+    for family, node in NODES.items():
         for lot in acc.get_my_subcategory_lots(node):
             live.append({
                 "family": family,
@@ -585,6 +724,8 @@ def main() -> None:
         phase_create(state, spec, limit)
     elif phase == "cfg":
         phase_cfg(state, spec)
+    elif phase == "cfg-new":
+        phase_cfg_new(state, spec)
     elif phase == "activate":
         phase_activate(state, spec)
     elif phase == "prune":
