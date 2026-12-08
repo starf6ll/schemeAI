@@ -44,10 +44,10 @@ DEFAULT_KNOWLEDGE = """FreezerAI — доступ к нейросетям чер
   Claude: claude-fable-5-2 (Fable 5.2), claude-fable-5-1, claude-opus-5-5 (Opus 5.5),
   claude-sonnet-5-5 (Sonnet 5.5), claude-sonnet-5-5-high, claude-haiku-5-5,
   claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-sonnet-4-6, claude-sonnet-4-5, claude-haiku-4-5.
-  GLM: glm-5.3 (GLM 5.3), glm-5.3-flash (GLM 5.3 Flash), glm-5.2 (GLM 5.2).
-  DeepSeek: deepseek-v4-pro, deepseek-v4-flash, deepseek-v4.1-flash.
+  GLM: glm-5.3 (GLM 5.3), glm-5.3-flash (GLM 5.3 Flash), glm-5.3-flash-uncensored (GLM 5.3 Flash Uncensored), glm-5.2 (GLM 5.2).
+  DeepSeek: deepseek-v4-pro, deepseek-v4-flash, deepseek-v4.1-flash, deepseek-v4.1-flash-1017-uncensored (DeepSeek V4.1 Flash Uncensored).
   Gemini: gemini-4-neon-xhigh (Gemini 4 Neon XHigh).
-  Kimi: kimi-k3, kimi-k3.1-pro, kimi-k2.6, kimi-k2.
+  Kimi: kimi-k3, kimi-k3.1-pro, kimi-k3.1-pro-uncensored (Kimi K3.1 Pro Uncensored), kimi-k2.6, kimi-k2.
   Grok: grok-4.7. Qwen: qwen3.8-max-0902, qwen4-max-preview.
   MiniMax: minimax-m4, minimax-m3.1, minimax-m3.1-flash, minimax-m3.
 • Цены, наличие и ссылки — только из блока «ЛОТЫ» ниже, ничего не выдумывать."""

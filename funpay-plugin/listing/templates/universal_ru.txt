@@ -4,7 +4,7 @@
 ✧ GPT-6.2 Astra + Sol | GPT-6.1 Terra | GPT-6 Luna
 ✦ Claude Fable 5.2 | Opus 5.5 | Sonnet 5.5 | Haiku 5.5
 ✧ DeepSeek V4 | DeepSeek V4.1 Flash
-✦ И другие модели!
+✦ Модели без цензуры и многое другое!
 
 ✅ ПОСЛЕ ПОКУПКИ ВЫ ПОЛУЧАЕТЕ:
 ✧ 🔑 API-ключ на {TOKENS} токенов

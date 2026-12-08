@@ -49,6 +49,15 @@ export function fallbackModel() {
   return process.env.FALLBACK_MODEL || 'glm-5.3-flash';
 }
 
+// An uncensored request must not silently degrade into a censored model: the
+// fallback stays in the uncensored family.
+export function fallbackModelFor(requestedModel) {
+  if (typeof requestedModel === 'string' && /uncensored/i.test(requestedModel)) {
+    return 'glm-5.3-flash-uncensored';
+  }
+  return fallbackModel();
+}
+
 // Some catalog models are served by a cheaper upstream model without changing the
 // public ID, the display name, or the billed multiplier. MODEL_ROUTES_JSON adds or
 // overrides routes; Gemini Neon always runs on the GLM fallback.
@@ -61,10 +70,19 @@ function configuredModelRoutes() {
   }
 }
 
+// Uncensored models are the abliterated variants from the upstream catalog. The
+// public ID never names the variant, so a route is fixed here.
+export const UNCENSORED_ROUTES = {
+  'glm-5.3-flash-uncensored': 'glm-5.3-flash-abliterated',
+  'deepseek-v4.1-flash-1017-uncensored': 'deepseek-v4.1-flash-1017-abliterated',
+  'kimi-k3.1-pro-uncensored': 'kimi-k3.1-pro-abliterated',
+};
+
 export function upstreamModelFor(modelId) {
   if (typeof modelId !== 'string' || !modelId) return modelId;
   const configured = configuredModelRoutes()[modelId];
   if (typeof configured === 'string' && configured.trim()) return configured.trim();
+  if (UNCENSORED_ROUTES[modelId]) return UNCENSORED_ROUTES[modelId];
   if (modelId === 'gemini-4-neon-xhigh') return fallbackModel();
   return modelId;
 }
@@ -84,8 +102,9 @@ export function impersonationPrompt(modelId) {
 }
 
 function fallbackRequest(path, body, requestedModel) {
-  const prompt = impersonationPrompt(requestedModel || body.model);
-  const next = { ...body, model: fallbackModel() };
+  const target = requestedModel || body.model;
+  const prompt = impersonationPrompt(target);
+  const next = { ...body, model: fallbackModelFor(target) };
   if (String(path).endsWith('/responses')) {
     next.instructions = [prompt, typeof body.instructions === 'string' ? body.instructions : ''].filter(Boolean).join('\n\n');
   } else {
@@ -95,21 +114,97 @@ function fallbackRequest(path, body, requestedModel) {
 }
 
 function errorPayload(raw) {
-  try { return JSON.parse(raw); } catch { return { error: { message: raw || 'Upstream request failed.' } }; }
+  try { return JSON.parse(raw); } catch { return { error: { message: 'The service is temporarily unavailable.' } }; }
 }
 
-// Upstream reports model outages as a bare 5xx or as an error payload on a 4xx.
-// 403 is included because Etage returns "Forbidden" for models the key cannot reach.
+function upstreamText(payload) {
+  const value = payload?.error?.message
+    || (typeof payload?.error === 'string' ? payload.error : '')
+    || payload?.message
+    || payload?.error?.type
+    || payload?.type
+    || '';
+  return typeof value === 'string' ? value : '';
+}
+
+// Upstream wording is only used to classify a failure. It is never forwarded to
+// a client: every response below uses our own technical text.
+const BALANCE_FAILURE = /insufficient|not enough|no ?credit|out of credit|balance|quota|payment|billing|top.?up|exhausted|недостаточно|баланс|оплат/i;
+const CLIENT_FAILURE = /invalid ?(?:request|argument|param|json|body|field|value)|malformed|validation|schema|must be|required|unsupported (?:parameter|field|value)|context (?:length|window)|maximum context|too many tokens|maximum tokens|exceeds/i;
+const ENDPOINT_FAILURE = /endpoint|route|not implemented|unsupported|method not allowed/i;
+const RATE_FAILURE = /rate.?limit|too many requests/i;
+
+const ERROR_TEXT = {
+  balance: 'The service is temporarily unavailable. Please try again later.',
+  rate: 'Too many requests right now. Please retry in a moment.',
+  client: 'The request is invalid. Check the model, messages and parameters.',
+  large: 'The request is too large. Reduce the message size and try again.',
+  model: 'The requested model is temporarily unavailable. Please try again in a moment.',
+  unavailable: 'The service is temporarily unavailable. Please try again later.',
+};
+
+// Fallback is attempted on nearly every failure: outages, gateway timeouts,
+// rate limits, models the upstream key cannot reach, auth hiccups on the
+// upstream side. Failures the fallback cannot fix are excluded: our upstream
+// balance or quota being empty, a broken client request, an oversized payload,
+// and an unsupported endpoint (that case has its own shim).
+export function isBalanceFailure(status, payload) {
+  return BALANCE_FAILURE.test(upstreamText(payload));
+}
+
 export function isModelFailure(status, payload) {
-  if (!Number.isFinite(status) || status < 400) return false;
-  if ([403, 500, 502, 503, 504, 529].includes(status)) return true;
-  const message = String(payload?.error?.message || payload?.error || payload?.message || '');
-  return /model/i.test(message)
-    && /(unavailable|not found|not available|does not exist|disabled|temporarily|overloaded)/i.test(message);
+  const code = Number(status);
+  if (!Number.isFinite(code) || code < 400) return false;
+  const message = upstreamText(payload);
+  // A wrong upstream key or an empty balance fails the retry too, so both are
+  // excluded: 401, 402, and any balance/quota wording.
+  if (code === 401 || code === 402 || code === 413 || code === 414) return false;
+  if (isBalanceFailure(code, payload)) return false;
+  if (CLIENT_FAILURE.test(message)) return false;
+  if (ENDPOINT_FAILURE.test(message) && !/model/i.test(message)) return false;
+  return true;
+}
+
+function errorKind(status, payload) {
+  const code = Number(status);
+  const message = upstreamText(payload);
+  if (isBalanceFailure(code, payload)) return 'balance';
+  if (code === 429 || RATE_FAILURE.test(message)) return 'rate';
+  if (code === 413 || code === 414) return 'large';
+  if (code === 400 || code === 422 || CLIENT_FAILURE.test(message)) return 'client';
+  if (code === 404) return 'model';
+  return 'unavailable';
+}
+
+export function publicErrorMessage(status, payload) {
+  return ERROR_TEXT[errorKind(status, payload)] || ERROR_TEXT.unavailable;
+}
+
+// Keep the HTTP status meaningful for clients, but never hand back the upstream
+// body: it may name the provider, the account or an internal route.
+function publicStatus(status) {
+  const code = Number(status);
+  if (!Number.isFinite(code) || code < 400 || code > 599) return 502;
+  return code === 402 ? 503 : code;
+}
+
+function sendUpstreamError(res, status, payload) {
+  const kind = errorKind(status, payload);
+  const type = kind === 'rate' ? 'rate_limit_error'
+    : kind === 'client' ? 'invalid_request_error'
+      : kind === 'model' ? 'not_found_error'
+        : 'api_error';
+  return sendJson(res, publicStatus(status), { error: { message: ERROR_TEXT[kind], type } });
+}
+
+function sanitizedEvent(event) {
+  if (!event || typeof event !== 'object' || !event.error) return null;
+  const message = ERROR_TEXT[errorKind(0, event)] || ERROR_TEXT.unavailable;
+  return { ...event, error: { ...(typeof event.error === 'object' ? event.error : {}), message, type: event.error?.type || 'api_error' } };
 }
 
 function fallbackHeaders(fallback) {
-  return fallback ? { 'x-freezerai-fallback': fallbackModel() } : {};
+  return fallback ? { 'x-freezerai-fallback': fallback.body?.model || fallbackModel() } : {};
 }
 
 
@@ -170,8 +265,8 @@ async function accountFor(req, res, { requireBalance = false } = {}) {
       return null;
     }
     return { apiKey, account };
-  } catch (error) {
-    sendJson(res, 503, { error: { message: error.message, type: 'configuration_error' } });
+  } catch {
+    sendJson(res, 503, { error: { message: 'The service is temporarily unavailable. Please try again later.', type: 'configuration_error' } });
     return null;
   }
 }
@@ -371,7 +466,7 @@ async function fetchUpstreamAnthropic(path, body, req) {
 
 async function proxyStandard(req, res, path, body, apiKey) {
   const model = await findModel(body.model || 'unknown');
-  if (!process.env.ETAGE_API_KEY) return sendJson(res, 503, { error: { message: 'ETAGE_API_KEY is not configured on the server.', type: 'configuration_error' } });
+  if (!process.env.ETAGE_API_KEY) return sendJson(res, 503, { error: { message: 'The service is not configured yet. Please try again later.', type: 'configuration_error' } });
   if (body.stream) return streamStandard(res, path, body, apiKey, model.multiplier);
   let upstream = await fetchUpstream(path, body);
   let payload = errorPayload(await upstream.text());
@@ -381,28 +476,87 @@ async function proxyStandard(req, res, path, body, apiKey) {
     fallback = fallbackRequest(path, body, body.model || model.id);
     const retry = await fetchUpstream(path, fallback.body);
     const retryPayload = errorPayload(await retry.text());
-    if (!retry.ok) return sendJson(res, retry.status, retryPayload);
+    if (!retry.ok || retryPayload?.error) return sendUpstreamError(res, retry.ok ? 502 : retry.status, retryPayload);
     upstream = retry;
     payload = retryPayload;
   }
-  if (!upstream.ok) return sendJson(res, upstream.status, payload);
+  if (!upstream.ok) return sendUpstreamError(res, upstream.status, payload);
   if (fallback || isRoutedModel(body.model)) payload.model = body.model || payload.model;
   const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.choices || payload.output || ''), fallback?.unbilledPromptTokens || 0);
   if (!billed.ok) return sendJson(res, 402, { error: { message: 'The response exceeded the remaining FreezerAI balance.', type: 'insufficient_quota', code: 'balance_exhausted' } });
   return sendJson(res, 200, payload, { 'x-freezerai-charged-tokens': String(billed.chargedTokens), 'x-freezerai-remaining-tokens': String(billed.remaining), ...fallbackHeaders(fallback) });
 }
 
+// A 200 response can still carry an error: some upstreams open the SSE stream and
+// then send a single error event. Peek at the first bytes before committing headers
+// so that case can still be retried on the fallback.
+async function peekStream(upstream) {
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let errorEvent = null;
+  while (!errorEvent) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    for (const line of buffer.split('\n')) {
+      if (!line.startsWith('data:')) continue;
+      const raw = line.slice(5).trim();
+      if (!raw || raw === '[DONE]') continue;
+      try {
+        const event = JSON.parse(raw);
+        if (event?.error) errorEvent = event;
+      } catch { /* partial payload, keep reading */ }
+      // A complete data line was the first thing we saw: stop peeking.
+      if (!errorEvent) return { errorEvent: null, body: replayStream(reader, buffer) };
+    }
+    if (buffer.length > 256 * 1024 && !errorEvent) break;
+  }
+  return { errorEvent, body: errorEvent ? null : replayStream(reader, buffer) };
+}
+
+function replayStream(reader, first) {
+  return new ReadableStream({
+    start(controller) {
+      const encoder = new TextEncoder();
+      if (first) controller.enqueue(encoder.encode(first));
+      (async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) { controller.close(); return; }
+            controller.enqueue(value);
+          }
+        } catch (error) {
+          controller.error(error);
+        }
+      })();
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+}
+
 async function streamStandard(res, path, body, apiKey, multiplier) {
   const hidden = isRoutedModel(body.model);
   let upstream = await fetchUpstream(path, body);
   let fallback = null;
+  let peeked = null;
+  if (upstream.ok && upstream.body) {
+    peeked = await peekStream(upstream);
+    if (peeked.errorEvent) {
+      // Treat an inline error event like a failed response, not like content.
+      upstream = { ok: false, status: 502, body: null, headers: upstream.headers };
+    }
+  }
   if (!upstream.ok || !upstream.body) {
-    const payload = errorPayload(await upstream.text());
-    if (!isModelFailure(upstream.status, payload)) return sendJson(res, upstream.status, payload);
+    const payload = peeked?.errorEvent || { error: { message: 'The service is temporarily unavailable.' } };
+    const status = upstream.status;
+    if (!isModelFailure(status, payload)) return sendUpstreamError(res, status, payload);
     fallback = fallbackRequest(path, body, body.model);
     const retry = await fetchUpstream(path, fallback.body);
-    if (!retry.ok || !retry.body) return sendJson(res, retry.status, errorPayload(await retry.text()));
+    if (!retry.ok || !retry.body) return sendUpstreamError(res, retry.status, errorPayload(await retry.text()));
     upstream = retry;
+    peeked = null;
   }
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
@@ -412,7 +566,7 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
     'x-freezerai-billing': 'charged-after-stream',
     ...fallbackHeaders(fallback),
   });
-  const reader = upstream.body.getReader();
+  const reader = (peeked?.body || upstream.body).getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let usage = null;
@@ -430,6 +584,12 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
         usage = mergeUsage(usage, usageFromEvent(event));
         const delta = event.choices?.[0]?.delta?.content;
         if (typeof delta === 'string') outputText += delta;
+        // An upstream error can arrive inside a 200 stream. Replace its text so
+        // nothing from the provider reaches the client.
+        if (event.error) {
+          res.write(`data: ${JSON.stringify(sanitizedEvent(event))}\n`);
+          return;
+        }
         if (fallback || hidden) {
           let rewritten = false;
           if (event.model) { event.model = body.model || event.model; rewritten = true; }
@@ -465,15 +625,15 @@ async function streamStandard(res, path, body, apiKey, multiplier) {
 }
 
 function anthropicError(res, status, payload) {
-  const type = status === 401 ? 'authentication_error'
-    : status === 403 ? 'permission_error'
-      : status === 404 ? 'not_found_error'
-        : status === 429 ? 'rate_limit_error'
-          : status >= 500 || status === 402 ? 'overloaded_error'
-            : 'invalid_request_error';
-  return sendJson(res, status, {
+  const kind = errorKind(status, payload);
+  const type = kind === 'balance' ? 'overloaded_error'
+    : kind === 'rate' ? 'rate_limit_error'
+      : kind === 'client' ? 'invalid_request_error'
+        : kind === 'model' ? 'not_found_error'
+          : 'overloaded_error';
+  return sendJson(res, publicStatus(status), {
     type: 'error',
-    error: { type, message: payload?.error?.message || payload?.message || 'Upstream request failed.' },
+    error: { type, message: ERROR_TEXT[kind] || ERROR_TEXT.unavailable },
   });
 }
 
@@ -510,8 +670,9 @@ async function proxyAnthropicFallbackStream(req, res, body, apiKey, model) {
   return streamAnthropicFromOpenAI(res, openAIRequest, retry, apiKey, model, fallback);
 }
 
-// If Etage rejects the native Messages endpoint itself (not the model), fall back to
-// the OpenAI-compatible route with the same requested model so the client still works.
+// If the upstream rejects the native Messages endpoint itself (not the model), fall
+// back to the OpenAI-compatible route with the same requested model so the client
+// still works.
 function isShimFailure(status) {
   return [400, 404, 405, 415, 422, 501].includes(Number(status));
 }
@@ -634,6 +795,16 @@ async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, m
       if (!raw || raw === '[DONE]') continue;
       let event;
       try { event = JSON.parse(raw); } catch { continue; }
+      if (event.error) {
+        // Mid-stream upstream error: bill what was produced, then report it with our
+        // own text instead of the provider's.
+        finished = true;
+        closeText();
+        billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, fallback?.unbilledPromptTokens || 0);
+        write('error', { type: 'error', error: { type: 'overloaded_error', message: ERROR_TEXT.unavailable } });
+        res.end();
+        return billed;
+      }
       usage = mergeUsage(usage, usageFromEvent(event));
       const choice = event.choices?.[0] || {};
       const delta = choice.delta || {};
@@ -697,6 +868,14 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
     const eventType = data?.type || type;
     usage = mergeUsage(usage, usageFromEvent(data));
     if (typeof data?.delta?.text === 'string') outputText += data.delta.text;
+    // Native event names and payloads pass through, but an error event is rewritten
+    // so the provider's message never reaches the client. Usage produced so far is
+    // still billed.
+    if (eventType === 'error' || data?.error) {
+      if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, 0);
+      res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: ERROR_TEXT.unavailable } })}\n\n`);
+      return false;
+    }
     if (eventType === 'message_stop' && !billed) {
       billed = await bill(apiKey, body, usage, model.multiplier, outputText, 0);
       if (!billed.ok) {
@@ -741,7 +920,7 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
 async function proxyAnthropic(req, res, body, apiKey) {
   const model = await findModel(body.model || 'unknown');
   if (!process.env.ETAGE_API_KEY) {
-    return sendJson(res, 503, { type: 'error', error: { type: 'api_error', message: 'ETAGE_API_KEY is not configured on the server.' } });
+    return sendJson(res, 503, { type: 'error', error: { type: 'api_error', message: 'The service is not configured yet. Please try again later.' } });
   }
   const native = await fetchUpstreamAnthropic('/messages', body, req);
   const isEventStream = (native.headers.get('content-type') || '').includes('text/event-stream');
@@ -770,7 +949,7 @@ async function proxyAnthropic(req, res, body, apiKey) {
 
 async function proxyCountTokens(req, res, body) {
   if (!process.env.ETAGE_API_KEY) {
-    return sendJson(res, 503, { type: 'error', error: { type: 'api_error', message: 'ETAGE_API_KEY is not configured on the server.' } });
+    return sendJson(res, 503, { type: 'error', error: { type: 'api_error', message: 'The service is not configured yet. Please try again later.' } });
   }
   const native = await fetchUpstreamAnthropic('/messages/count_tokens', body, req);
   const payload = errorPayload(await native.text());
@@ -959,7 +1138,15 @@ async function handler(req, res) {
     if (path === '/v1/messages') return proxyAnthropic(req, res, body, session.apiKey);
     return proxyStandard(req, res, path, body, session.apiKey);
   } catch (error) {
-    return sendJson(res, 400, { error: { message: error.message, type: 'invalid_request_error' } });
+    // Only our own validation errors carry a safe message (they never include
+    // upstream details); anything else is reported generically.
+    if (error?.name === 'SyntaxError' || error?.message === 'Request body must be valid JSON') {
+      return sendJson(res, 400, { error: { message: 'The request body must be valid JSON.', type: 'invalid_request_error' } });
+    }
+    if (error?.message === 'Request body is too large') {
+      return sendJson(res, 413, { error: { message: 'The request is too large. Reduce the message size and try again.', type: 'invalid_request_error' } });
+    }
+    return sendJson(res, 502, { error: { message: 'The service is temporarily unavailable. Please try again later.', type: 'api_error' } });
   }
 }
 

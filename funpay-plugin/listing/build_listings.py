@@ -155,21 +155,64 @@ def vol_key(millions: float) -> float:
     return round(float(millions), 3)
 
 
-def live_lot_ids(lots_path: Path | None) -> dict[tuple[str, float], int]:
-    """Map (family, volume) -> lot id from the assistant's live snapshot.
+def live_lot_ids(lots_path: Path | None, state_path: Path | None = None) -> dict[tuple[str, float], int]:
+    """Map (family, volume) -> lot id, preferring ids we already published.
 
     Titles arrive through FunPay with extra fields glued on the end
     (``, Другое количество, 5кк токенов, Без захода на аккаунт``), so the
     volume is read with a regex from the head of the title, not by splitting.
+
+    The Cardinal plugin rewrites its snapshot and drops our ``node`` field. Without
+    it OpenCode and Cursor titles look like Claude ones (same model list), so the
+    title alone cannot classify every lot. ``publish_state.json`` remembers the id
+    and the exact title we wrote for each lot, so it drives the mapping first;
+    a title still has to match before an id is trusted.
     """
     if not lots_path or not lots_path.exists():
         return {}
+
     data = json.loads(lots_path.read_text(encoding="utf-8"))
     volume_re = re.compile(r"(\d+(?:[.,]\d+)?)\s*(МЛН|МЛРД)", re.IGNORECASE)
     node_family = {node: family for family, node in NODES.items()}
+    live = {int(lot["id"]): lot for lot in data["lots"]}
+
     result: dict[tuple[str, float], int] = {}
+    taken: set[int] = set()
+
+    # 1. Ids we published, validated against the title from the snapshot.
+    if state_path and state_path.exists():
+        try:
+            saved = json.loads(state_path.read_text(encoding="utf-8")).get("lots", {})
+        except json.JSONDecodeError:
+            saved = {}
+        for label, entry in saved.items():
+            family, _, volume = label.partition(":")
+            lot_id = entry.get("lot_id")
+            if not lot_id or family not in FAMILIES or int(lot_id) in taken:
+                continue
+            lot = live.get(int(lot_id))
+            if not lot:
+                continue
+            title = str(lot["title"])
+            expected = str(entry.get("title_ru") or "").strip()
+            if expected and not title.startswith(expected):
+                continue  # renamed or repurposed: do not trust the saved id
+            try:
+                key = (family, vol_key(float(volume)))
+            except ValueError:
+                continue
+            result[key] = int(lot_id)
+            taken.add(int(lot_id))
+
+    # 2. Anything else, classified from the title (only the older families).
     is_active: dict[tuple[str, float], bool] = {}
+    for key, lot_id in result.items():
+        is_active[key] = bool(live[lot_id].get("active", True))
+
     for lot in data["lots"]:
+        lot_id = int(lot["id"])
+        if lot_id in taken:
+            continue
         title = lot["title"]
         node = lot.get("node")
         family = node_family.get(int(node)) if node else None
@@ -187,18 +230,24 @@ def live_lot_ids(lots_path: Path | None) -> dict[tuple[str, float], int]:
         active = bool(lot.get("active", True))
 
         if key not in result:
-            result[key] = int(lot["id"])
+            result[key] = lot_id
             is_active[key] = active
+            taken.add(lot_id)
             continue
         # A hidden duplicate can share the title of a live lot. Never let it
         # steal the id: buyers can only open the active one.
         if is_active[key] and not active:
             continue
         if active and not is_active[key]:
-            result[key] = int(lot["id"])
+            taken.discard(result[key])
+            result[key] = lot_id
             is_active[key] = active
+            taken.add(lot_id)
             continue
-        result[key] = min(result[key], int(lot["id"]))
+        if lot_id < result[key]:
+            taken.discard(result[key])
+            result[key] = lot_id
+            taken.add(lot_id)
     return result
 
 
@@ -216,8 +265,8 @@ def family_of(title: str) -> str | None:
     return None
 
 
-def build(lots_path: Path | None) -> dict:
-    ids = live_lot_ids(lots_path)
+def build(lots_path: Path | None, state_path: Path | None = None) -> dict:
+    ids = live_lot_ids(lots_path, state_path)
     desc_ru = render("universal_ru.txt", TOKENS="{TOKENS}")
     desc_en = render("universal_en.txt", TOKENS="{TOKENS}")
     delivery_ru = render("delivery_ru.txt", TOKENS="{TOKENS}")
@@ -332,7 +381,7 @@ if __name__ == "__main__":
     snapshot = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(
         r"C:\Users\MSI\Downloads\FunPayCardinal-main\storage\plugins\freezerai_ai_assistant_lots.json"
     )
-    spec = build(snapshot)
+    spec = build(snapshot, OUT / "publish_state.json")
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "listings.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
     (OUT / "preview.md").write_text(preview(spec), encoding="utf-8")

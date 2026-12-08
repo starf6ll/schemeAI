@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import gateway, { impersonationPrompt, upstreamUrl } from '../api/gateway.js';
+import gateway, { impersonationPrompt, upstreamUrl, UNCENSORED_ROUTES } from '../api/gateway.js';
 import { blockApiKey, estimateTokens, getChargeRate, setChargeRate, unblockApiKey } from '../lib/auth.js';
 import { getModels, groupRank, isListedModel, snapshotModels } from '../lib/catalog.js';
 import catalogEntries from '../model-catalog.json' with { type: 'json' };
@@ -991,3 +991,194 @@ test('OpenAI tools are forwarded untouched for agentic clients', async (t) => {
   assert.equal(response.data.choices[0].message.tool_calls[0].function.name, 'shell');
 });
 
+
+test('uncensored models route to their abliterated upstream IDs under public names', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const routes = {};
+  const redis = redisMock([
+    { id: 'glm-5.3-flash-uncensored', name: 'GLM 5.3 Flash Uncensored', multiplier: 4 },
+    { id: 'deepseek-v4.1-flash-1017-uncensored', name: 'DeepSeek V4.1 Flash Uncensored', multiplier: 4 },
+    { id: 'kimi-k3.1-pro-uncensored', name: 'Kimi K3.1 Pro Uncensored', multiplier: 41 },
+  ], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    routes[body.model] = true;
+    return Response.json({
+      id: 'chatcmpl-uncensored', model: body.model,
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  for (const [publicId, upstreamId] of Object.entries(UNCENSORED_ROUTES)) {
+    const response = await request('/v1/chat/completions', 'POST', {
+      authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+    }, { model: publicId, messages: [{ role: 'user', content: 'ok' }] });
+    assert.equal(response.statusCode, 200, publicId);
+    assert.equal(response.data.model, publicId);
+    assert.ok(routes[upstreamId], `${publicId} must reach the upstream as ${upstreamId}`);
+    assert.ok(!routes[publicId], `${publicId} must never reach the upstream by its public name`);
+  }
+});
+
+test('uncensored models stay in the public catalog and in the listed filter', () => {
+  const ids = snapshotModels().map((model) => model.id);
+  for (const id of Object.keys(UNCENSORED_ROUTES)) {
+    assert.ok(ids.includes(id), `${id} must be listed`);
+    assert.ok(isListedModel({ id }), `${id} must pass the public filter`);
+  }
+  assert.ok(!isListedModel({ id: 'glm-5.3-flash-abliterated' }));
+  assert.ok(!isListedModel({ id: 'jb-kimi-k3.1-pro' }));
+});
+
+test('the fallback for an uncensored model stays uncensored', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const calls = [];
+  const redis = redisMock([{ id: 'glm-5.3-flash-uncensored', name: 'GLM 5.3 Flash Uncensored', multiplier: 4 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    calls.push(body.model);
+    if (calls.length === 1) return Response.json({ error: { message: 'Model overloaded' } }, { status: 503 });
+    // The fallback stays uncensored on the wire, then gets its abliterated route.
+    assert.equal(body.model, 'glm-5.3-flash-abliterated');
+    return Response.json({
+      id: 'chatcmpl-unc', model: 'glm-5.3-flash-uncensored',
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'glm-5.3-flash-uncensored', messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers['x-freezerai-fallback'], 'glm-5.3-flash-uncensored');
+  assert.equal(response.data.model, 'glm-5.3-flash-uncensored');
+});
+
+test('upstream errors are retried on the fallback unless retrying cannot help', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'qwen4-max-preview', name: 'Qwen4 Max Preview', multiplier: 10 }], capture);
+  const attempts = [];
+  let mode = 'retry';
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    attempts.push(body.model);
+    if (body.model === 'glm-5.3-flash') {
+      return Response.json({
+        id: 'chatcmpl-ok', model: 'glm-5.3-flash',
+        choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+      });
+    }
+    if (mode === 'balance') return Response.json({ error: { message: 'Insufficient balance on the account' } }, { status: 402 });
+    if (mode === 'badrequest') return Response.json({ error: { message: 'Invalid value for parameter temperature' } }, { status: 400 });
+    return Response.json({ error: { message: 'Upstream timeout' } }, { status: 504 });
+  });
+
+  const requestWith = async () => request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'qwen4-max-preview', messages: [{ role: 'user', content: 'ok' }] });
+
+  mode = 'retry';
+  const fallback = await requestWith();
+  assert.equal(fallback.statusCode, 200);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1], 'glm-5.3-flash');
+
+  for (const blocked of ['balance', 'badrequest']) {
+    mode = blocked;
+    attempts.length = 0;
+    const response = await requestWith();
+    assert.ok(response.statusCode >= 400, blocked);
+    assert.equal(attempts.length, 1, `${blocked} must not be retried`);
+    assert.equal(attempts[0], 'qwen4-max-preview');
+  }
+});
+
+test('provider wording never reaches the client', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'gpt-6-sol', name: 'GPT 6 Sol', multiplier: 5 }], capture);
+  const SECRET = 'etage.one internal key sk_live_SECRET was rejected by provider';
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return Response.json({ error: { message: SECRET, type: 'upstream_error' } }, { status: 500 });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-sol', messages: [{ role: 'user', content: 'ok' }] });
+  assert.ok(response.statusCode >= 500);
+  assert.doesNotMatch(JSON.stringify(response.data), /etage|sk_live_SECRET|provider/i);
+
+  const anthropic = await request('/v1/messages', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-sol', max_tokens: 10, messages: [{ role: 'user', content: 'ok' }] });
+  assert.ok(anthropic.statusCode >= 500);
+  assert.doesNotMatch(JSON.stringify(anthropic.data), /etage|sk_live_SECRET|provider/i);
+});
+
+test('an error event that opens a stream is retried on the fallback', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'gpt-6-sol', name: 'GPT 6 Sol', multiplier: 5 }], capture);
+  const SECRET = 'etage upstream overloaded for account 42';
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    calls += 1;
+    const body = JSON.parse(init.body);
+    if (calls === 1) {
+      const chunks = [`data: ${JSON.stringify({ error: { message: SECRET } })}\n\n`].map((chunk) => new TextEncoder().encode(chunk));
+      return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    assert.equal(body.model, 'glm-5.3-flash');
+    const chunks = [
+      'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+      'data: [DONE]\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-sol', stream: true, messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls, 2);
+  assert.equal(res.headers['x-freezerai-fallback'], 'glm-5.3-flash');
+  assert.doesNotMatch(output, /etage|account 42/i);
+  assert.match(output, /"content":"ok"/);
+});
+
+test('an error event mid-stream is replaced with our own text', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'gpt-6-sol', name: 'GPT 6 Sol', multiplier: 5 }], capture);
+  const SECRET = 'etage upstream overloaded for account 42';
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const chunks = [
+      'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+      `data: ${JSON.stringify({ error: { message: SECRET } })}\n\n`,
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-sol', stream: true, messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(res.statusCode, 200);
+  assert.doesNotMatch(output, /etage|account 42/i);
+  assert.match(output, /temporarily unavailable/i);
+});
