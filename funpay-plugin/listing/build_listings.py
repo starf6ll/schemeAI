@@ -23,8 +23,13 @@ TPL = HERE / "templates"
 OUT = HERE / "out"
 
 EXISTING_VOLUMES = [1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 35, 40, 45, 50, 100]
-NEW_VOLUMES = [1.5, 150, 200, 250, 300, 400, 500, 600, 800, 1000]
+NEW_VOLUMES = [0.5, 1.5, 150, 200, 250, 300, 400, 500, 600, 800, 1000]
 VOLUMES = [1, 1.5, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 35, 40, 45, 50, 100, 150, 200, 250, 300, 400, 500, 600, 800, 1000]
+
+# The smallest lot: 500 000 tokens for 0.5 ₽. FunPay's minimum purchase is 1 ₽,
+# so a buyer takes two units and receives two 500K keys (1M in total).
+LOW_VOLUME = 0.5
+LOW_PRICE = ".5"  # FunPay rejects "0.5"; it stores the price exactly as written.
 
 # FunPay caps how many offers a seller may keep in some subcategories (20 is
 # the usual ceiling). Cursor (3736) refuses the 21st with «Много предложений в
@@ -34,8 +39,9 @@ VOLUME_CAP = {"cursor": 20, "gemini": 20}
 
 
 def volumes_for(family: str) -> list[float]:
+    # Capped ladders are already full: a new 500K offer would exceed the cap.
     cap = VOLUME_CAP.get(family)
-    return VOLUMES[:cap] if cap else VOLUMES
+    return VOLUMES[:cap] if cap else [LOW_VOLUME, *VOLUMES]
 
 
 # Live prices, taken from the 68-lot snapshot. New tiers follow the same rule
@@ -44,7 +50,9 @@ LIVE_PRICES = {1: 1, 2: 1, 3: 2, 4: 2, 5: 3, 6: 3, 8: 4, 10: 5, 15: 8, 20: 10,
                25: 13, 30: 15, 35: 18, 40: 20, 45: 23, 50: 25, 100: 50}
 
 
-def price_for(millions: float) -> int:
+def price_for(millions: float) -> float | str:
+    if millions == LOW_VOLUME:
+        return LOW_PRICE
     return LIVE_PRICES[int(millions)] if int(millions) in LIVE_PRICES and millions == int(millions) else math.ceil(millions / 2)
 
 
@@ -100,6 +108,8 @@ NODES = {
 
 
 def vol_ru(millions: float) -> str:
+    if millions == LOW_VOLUME:
+        return "500К"  # Cyrillic К, as buyers see it on FunPay
     if millions >= 1000:
         return "1 МЛРД"
     if millions == int(millions):
@@ -108,6 +118,8 @@ def vol_ru(millions: float) -> str:
 
 
 def vol_en(millions: float) -> str:
+    if millions == LOW_VOLUME:
+        return "500K"  # Latin K for the English title
     if millions >= 1000:
         return "1B"
     if millions == int(millions):
@@ -304,7 +316,7 @@ def build(lots_path: Path | None, state_path: Path | None = None) -> dict:
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "families": FAMILIES,
-        "volumes": VOLUMES,
+        "volumes": [LOW_VOLUME, *VOLUMES],
         "new_volumes": NEW_VOLUMES,
         "lots": lots,
     }

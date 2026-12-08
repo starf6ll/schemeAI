@@ -79,27 +79,13 @@ def api_post(url: str, body: dict, secret: str, timeout: int = 90) -> dict:
 
 
 def create_keys(volume: float) -> list[str]:
-    """200 keys with balance == volume. 1.5M is minted at 1M and then credited."""
+    """Mint 200 keys with balance == volume (0.5M, 1.5M and up are all exact)."""
     base, secret = gateway()
-    millions = int(volume)
-    whole = volume == millions
-    payload_millions = millions if whole else 1
-
     result = api_post(f"{base}/api/admin/keys",
-                      {"millions": payload_millions, "count": KEYS_PER_LOT}, secret)
+                      {"millions": volume, "count": KEYS_PER_LOT}, secret)
     keys = result["keys"]
     if len(keys) != KEYS_PER_LOT:
         raise RuntimeError(f"created {len(keys)} keys instead of {KEYS_PER_LOT}")
-
-    if whole:
-        return keys
-
-    extra = int(round((volume - payload_millions) * 1_000_000))
-    for index, key in enumerate(keys, 1):
-        api_post(f"{base}/api/admin/credit",
-                 {"apiKey": key, "tokens": extra, "reason": "FunPay lot mint"}, secret)
-        if index % 25 == 0:
-            print(f"    credited {index}/{KEYS_PER_LOT}", flush=True)
     return keys
 
 
@@ -416,6 +402,7 @@ def phase_cfg(state: dict, spec: dict) -> None:
             cfg.set(name, "disable", "0")
             cfg.set(name, "disableAutoRestore", "1")
             cfg.set(name, "disableAutoDisable", "1")
+            cfg.set(name, "disableMultiDelivery", "0")
             added += 1
 
     write_cfg(cfg)
@@ -427,6 +414,20 @@ def phase_cfg(state: dict, spec: dict) -> None:
 def vol_key(millions: float) -> float:
     """Exact volume key. int() would collapse 1.5 onto 1 and lose a lot id."""
     return round(float(millions), 3)
+
+
+def quantity_label(value: str) -> str:
+    """Render the free-text quantity the way FunPay shows it.
+
+    FunPay glues the raw value into the short description. Most lots use whole
+    millions ("5"), but the 500K tier is a fraction ("0,5"), so the label must
+    keep decimals instead of truncating them.
+    """
+    raw = str(value or "").strip().replace(",", ".")
+    try:
+        return f"{float(raw):g}".replace(".", ",")
+    except ValueError:
+        return str(value or "").strip()
 
 
 def live_section_name(fields, title: str) -> str:
@@ -445,11 +446,7 @@ def live_section_name(fields, title: str) -> str:
 
     if quantity:
         if quantity == "Другое количество":
-            try:
-                rounded = int(float(quantity2.replace(",", ".")))
-            except ValueError:
-                rounded = 0
-            parts.append(f"Другое количество, {rounded}кк токенов")
+            parts.append(f"Другое количество, {quantity_label(quantity2)}кк токенов")
         else:
             parts.append(quantity)
     if method:
@@ -561,6 +558,7 @@ def phase_cfg_sync(state: dict, spec: dict) -> None:
         cfg.set(name, "disable", "0")
         cfg.set(name, "disableAutoRestore", "1")
         cfg.set(name, "disableAutoDisable", "1")
+        cfg.set(name, "disableMultiDelivery", "0")
         added += 1
 
     # Everything not needed by a live lot is dead weight and can mis-match later.
@@ -586,11 +584,7 @@ def planned_section_name(lot: dict, selects: dict[str, list[str]]) -> str:
     quantity, quantity2 = pick_quantity(selects, lot["volume_m"])
     if quantity:
         if quantity == "Другое количество":
-            try:
-                rounded = int(float(quantity2.replace(",", ".")))
-            except ValueError:
-                rounded = 0
-            parts.append(f"Другое количество, {rounded}кк токенов")
+            parts.append(f"Другое количество, {quantity_label(quantity2)}кк токенов")
         else:
             parts.append(quantity)
     if "fields[method]" in selects:
@@ -629,6 +623,7 @@ def phase_cfg_new(state: dict, spec: dict) -> None:
         cfg.set(name, "disable", "0")
         cfg.set(name, "disableAutoRestore", "1")
         cfg.set(name, "disableAutoDisable", "1")
+        cfg.set(name, "disableMultiDelivery", "0")
         added += 1
 
     write_cfg(cfg)

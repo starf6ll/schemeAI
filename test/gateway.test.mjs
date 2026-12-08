@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import gateway, { impersonationPrompt, upstreamUrl, UNCENSORED_ROUTES } from '../api/gateway.js';
 import { blockApiKey, estimateTokens, getChargeRate, setChargeRate, unblockApiKey } from '../lib/auth.js';
 import { getModels, groupRank, isListedModel, snapshotModels } from '../lib/catalog.js';
+import { resetUpstreamKeys } from '../lib/upstream-keys.js';
 import catalogEntries from '../model-catalog.json' with { type: 'json' };
 import { renderPage } from '../web/views.mjs';
 
@@ -913,6 +914,18 @@ test('admin key creation mints keys only with the admin secret', async (t) => {
     'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
   }, { millions: 0, count: 1 });
   assert.equal(badMillions.statusCode, 400);
+
+  const belowFloor = await request('/api/admin/keys', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { millions: 0.1, count: 1 });
+  assert.equal(belowFloor.statusCode, 400);
+
+  const half = await request('/api/admin/keys', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { millions: 0.5, count: 1 });
+  assert.equal(half.statusCode, 200);
+  assert.equal(half.data.tokenBalance, 500000);
+  assert.equal(String(store.get(`balance:${half.data.keys[0]}`)), '500000');
 });
 
 test('admin notices and dashboard acknowledgement follow the key', async (t) => {
@@ -1669,4 +1682,87 @@ test('a gated native Anthropic stream still delivers the order link', async (t) 
   assert.ok(output.includes('https://funpay.com/orders/ABC123/'));
   assert.match(output, /"type":"content_block_start","index":1/);
   assert.match(output, /message_stop/);
+});
+
+test('an exhausted upstream key is replaced by the next key in the list', async (t) => {
+  fallbackFixture(t);
+  process.env.ETAGE_API_KEY = 'sk-first,sk-second';
+  delete process.env.ETAGE_API_KEYS;
+  resetUpstreamKeys();
+  t.after(() => resetUpstreamKeys());
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 1 }], {});
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    seen.push(init.headers.authorization);
+    if (init.headers.authorization === 'Bearer sk-first') {
+      return Response.json({ error: { message: 'insufficient balance on this account' } }, { status: 402 });
+    }
+    return Response.json({
+      id: 'chatcmpl-rotate', model: 'gpt-6.2-sol',
+      choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'Say OK.' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.data.choices[0].message.content, 'OK');
+  assert.deepEqual(seen, ['Bearer sk-first', 'Bearer sk-second']);
+});
+
+test('a broken client request is not retried with another key', async (t) => {
+  fallbackFixture(t);
+  process.env.ETAGE_API_KEY = 'sk-first,sk-second';
+  delete process.env.ETAGE_API_KEYS;
+  resetUpstreamKeys();
+  t.after(() => resetUpstreamKeys());
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 1 }], {});
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    seen.push(init.headers.authorization);
+    return Response.json({ error: { message: 'invalid request: messages must be an array' } }, { status: 400 });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'Say OK.' }] });
+
+  assert.equal(response.statusCode, 400);
+  assert.deepEqual(seen, ['Bearer sk-first']);
+});
+
+test('the stream path also rotates a key that answers with an error status', async (t) => {
+  fallbackFixture(t);
+  process.env.ETAGE_API_KEY = 'sk-first,sk-second';
+  delete process.env.ETAGE_API_KEYS;
+  resetUpstreamKeys();
+  t.after(() => resetUpstreamKeys());
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 1 }], {});
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    seen.push(init.headers.authorization);
+    if (init.headers.authorization === 'Bearer sk-first') {
+      return Response.json({ error: { message: 'account suspended' } }, { status: 403 });
+    }
+    const chunks = [
+      'data: {"model":"gpt-6.2-sol","choices":[{"delta":{"content":"OK"}}]}\n\n',
+      'data: {"model":"gpt-6.2-sol","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+      'data: [DONE]\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', stream: true, messages: [{ role: 'user', content: 'Say OK.' }] });
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(seen, ['Bearer sk-first', 'Bearer sk-second']);
+  assert.match(output, /"finish_reason":"stop"/);
 });

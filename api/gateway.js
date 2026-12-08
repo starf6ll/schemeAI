@@ -1,9 +1,10 @@
 import { timingSafeEqual } from 'node:crypto';
 import { getModels, findModel } from '../lib/catalog.js';
-import { chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory } from '../lib/auth.js';
+import { MAX_KEY_MILLIONS, MIN_KEY_MILLIONS, chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory, millionsToTokens, normalizeMillions } from '../lib/auth.js';
 import { applyGate, confirmationSuffix, ensureConfirmation, orderGate } from '../lib/confirm-gate.js';
 import { acknowledgeNotice, getNotices, normalizeOrderId, removeNoticesByOrder, setNotice } from '../lib/notices.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
+import { hasUpstreamKey, keyFailureCooldown, parkUpstreamKey, unparkUpstreamKey, upstreamKeyPlan } from '../lib/upstream-keys.js';
 
 const jsonHeaders = {
   'content-type': 'application/json; charset=utf-8',
@@ -400,12 +401,50 @@ async function bill(apiKey, body, usage, multiplier, outputText = '', unbilledPr
   return { ...result, usage: known || { input_tokens: estimateTokens(textFromMessages(body.messages)), output_tokens: estimateTokens(outputText), total_tokens: total }, realTokens: total };
 }
 
-function commonUpstreamHeaders() {
+function commonUpstreamHeaders(key) {
   return {
-    authorization: `Bearer ${process.env.ETAGE_API_KEY}`,
+    authorization: `Bearer ${key}`,
     'content-type': 'application/json',
     accept: 'application/json, text/event-stream',
   };
+}
+
+// Every upstream POST goes through the same rotation: the first key is chosen
+// round-robin, a key-specific failure parks that key and the request is retried
+// with the next one, and a response that is not about the key is returned as is
+// so the normal fallback rules still apply.
+async function fetchUpstreamWithRotation(url, payload, headersFor) {
+  const plan = upstreamKeyPlan();
+  if (!plan.length) return fetch(url, { method: 'POST', headers: headersFor(null), body: payload });
+
+  let lastResponse = null;
+  let lastError = null;
+  for (const key of plan) {
+    let response;
+    try {
+      response = await fetch(url, { method: 'POST', headers: headersFor(key), body: payload });
+    } catch (error) {
+      lastError = error;
+      parkUpstreamKey(key, 60_000);
+      continue;
+    }
+    if (response.ok) {
+      unparkUpstreamKey(key);
+      response._freezeraiKey = key;
+      return response;
+    }
+    let message = '';
+    try { message = upstreamText(errorPayload(await response.clone().text())); } catch { /* unreadable body */ }
+    const cooldown = keyFailureCooldown(response.status, message);
+    if (!cooldown) {
+      response._freezeraiKey = key;
+      return response;
+    }
+    parkUpstreamKey(key, cooldown);
+    lastResponse = response;
+  }
+  if (lastResponse) return lastResponse;
+  throw lastError || new Error('No upstream key is available');
 }
 
 // The gate only rewrites the model and adds a system block; the buyer's own messages
@@ -423,11 +462,11 @@ async function fetchUpstream(path, body, gate = null) {
     // the client keeps seeing the model it asked for.
     if (gate.active) payload = { ...payload, model: fallbackModelFor(body.model) };
   }
-  return fetch(upstreamUrl(path), {
-    method: 'POST',
-    headers: commonUpstreamHeaders(),
-    body: JSON.stringify(routeBody(payload)),
-  });
+  return fetchUpstreamWithRotation(
+    upstreamUrl(path),
+    JSON.stringify(routeBody(payload)),
+    (key) => commonUpstreamHeaders(key || process.env.ETAGE_API_KEY),
+  );
 }
 
 function anthropicText(content) {
@@ -546,10 +585,10 @@ function openAIToAnthropic(data, requestedModel) {
   };
 }
 
-function anthropicHeaders(req) {
+function anthropicHeaders(req, key) {
   const headers = {
-    authorization: `Bearer ${process.env.ETAGE_API_KEY}`,
-    'x-api-key': process.env.ETAGE_API_KEY,
+    authorization: `Bearer ${key}`,
+    'x-api-key': key,
     'content-type': 'application/json',
     accept: 'application/json, text/event-stream',
     'anthropic-version': req?.headers?.['anthropic-version'] || '2023-06-01',
@@ -564,16 +603,16 @@ async function fetchUpstreamAnthropic(path, body, req, gate = null) {
     payload = applyGate(body, path, gate.prompt);
     if (gate.active) payload = { ...payload, model: fallbackModelFor(body.model) };
   }
-  return fetch(upstreamUrl(path), {
-    method: 'POST',
-    headers: anthropicHeaders(req),
-    body: JSON.stringify(routeBody(payload)),
-  });
+  return fetchUpstreamWithRotation(
+    upstreamUrl(path),
+    JSON.stringify(routeBody(payload)),
+    (key) => anthropicHeaders(req, key || process.env.ETAGE_API_KEY),
+  );
 }
 
 async function proxyStandard(req, res, path, body, apiKey, gate = null) {
   const model = await findModel(body.model || 'unknown');
-  if (!process.env.ETAGE_API_KEY) return sendJson(res, 503, { error: { message: 'The service is not configured yet. Please try again later.', type: 'configuration_error' } });
+  if (!hasUpstreamKey()) return sendJson(res, 503, { error: { message: 'The service is not configured yet. Please try again later.', type: 'configuration_error' } });
   if (body.stream) return streamStandard(res, path, body, apiKey, model.multiplier, gate);
   let upstream = await fetchUpstream(path, body, gate);
   let payload = errorPayload(await upstream.text());
@@ -1168,7 +1207,7 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
 
 async function proxyAnthropic(req, res, body, apiKey, gate = null) {
   const model = await findModel(body.model || 'unknown');
-  if (!process.env.ETAGE_API_KEY) {
+  if (!hasUpstreamKey()) {
     return sendJson(res, 503, { type: 'error', error: { type: 'api_error', message: 'The service is not configured yet. Please try again later.' } });
   }
   const native = await fetchUpstreamAnthropic('/messages', body, req, gate);
@@ -1197,7 +1236,7 @@ async function proxyAnthropic(req, res, body, apiKey, gate = null) {
 }
 
 async function proxyCountTokens(req, res, body) {
-  if (!process.env.ETAGE_API_KEY) {
+  if (!hasUpstreamKey()) {
     return sendJson(res, 503, { type: 'error', error: { type: 'api_error', message: 'The service is not configured yet. Please try again later.' } });
   }
   const native = await fetchUpstreamAnthropic('/messages/count_tokens', body, req);
@@ -1298,11 +1337,12 @@ async function handler(req, res) {
     }
     try {
       const body = await readJsonBody(req);
-      const millions = Math.floor(Number(body.millions));
+      const rawMillions = Number(String(body.millions ?? '').replace(',', '.'));
       const count = Math.floor(Number(body.count));
-      if (!Number.isSafeInteger(millions) || millions < 1 || millions > 1000) {
-        return sendJson(res, 400, { error: { message: 'millions must be an integer from 1 to 1000.', type: 'invalid_request_error' } });
+      if (!Number.isFinite(rawMillions) || rawMillions < MIN_KEY_MILLIONS || rawMillions > MAX_KEY_MILLIONS) {
+        return sendJson(res, 400, { error: { message: 'millions must be a number from 0.2 to 1000 (0.2 = 200 000 tokens).', type: 'invalid_request_error' } });
       }
+      const millions = normalizeMillions(rawMillions);
       if (!Number.isSafeInteger(count) || count < 1 || count > 500) {
         return sendJson(res, 400, { error: { message: 'count must be an integer from 1 to 500.', type: 'invalid_request_error' } });
       }
@@ -1311,7 +1351,7 @@ async function handler(req, res) {
         ok: true,
         created: keys.length,
         millions,
-        tokenBalance: millions * 1_000_000,
+        tokenBalance: millionsToTokens(millions),
         keys,
       });
     } catch (error) {
