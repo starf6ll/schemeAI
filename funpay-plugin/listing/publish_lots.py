@@ -323,40 +323,25 @@ def section_variants(title: str, volume: float) -> list[str]:
 
 
 def phase_cfg(state: dict, spec: dict) -> None:
+    """Add sections for the new titles, keeping the old ones so the running
+    Cardinal keeps matching every lot until it is restarted."""
     if not state["images"]:
         raise RuntimeError("run the images phase first")
-
-    # FunPay builds the section name from the live lot: title + quantity + method.
-    # The quantity dropdown only accepts whole millions, so the live text is the
-    # only reliable source — read it instead of guessing.
-    acc = account()
-    live_titles = {}
-    for family, node in (("claude", 4234), ("gpt", 4448), ("glm", 4676), ("grok", 4629)):
-        for lot in acc.get_my_subcategory_lots(node):
-            live_titles[(family, str(lot.description or "").strip())] = int(lot.id)
-
     backup_path = backup(CFG_PATH)
     print("  backup:", backup_path.name)
 
     cfg = read_cfg()
     template = (HERE / "templates" / "delivery_ru.txt").read_text(encoding="utf-8").rstrip("\n")
     added = 0
-    unresolved = []
 
     for lot in spec["lots"]:
-        if lot["action"] == "keep":
-            continue
-
-        prefix = lot["title_ru"].strip()
-        matches = [text for (family, text) in live_titles
-                   if family == lot["family"] and text.startswith(prefix)]
-        if not matches:
-            unresolved.append(f"{lot['family']}:{lot['volume_m']:g}")
-            continue
-
         tokens = f"{int(round(lot['volume_m'] * 1_000_000)):,}".replace(",", " ")
         response = delivery_text(template, tokens)
-        for name in matches:
+
+        # A live lot's section name is its title plus FunPay's own suffixes.
+        # Add the plain title and the known suffix variants; the real suffix set
+        # is reconciled later by phase_cfg_sync against the live lots.
+        for name in section_variants(lot["title_ru"], lot["volume_m"]):
             if name in cfg.sections():
                 continue
             cfg.add_section(name)
@@ -368,38 +353,177 @@ def phase_cfg(state: dict, spec: dict) -> None:
             added += 1
 
     write_cfg(cfg)
-    state["cfg_done"] = True
-    state["cfg_sections"] = added
-    state["cfg_unresolved"] = unresolved
+    state["cfg_sections_added"] = state.get("cfg_sections_added", 0) + added
     save_state(state)
-    print(f"  added {added} sections, total {len(cfg.sections())}")
-    if unresolved:
-        print("  unresolved:", unresolved)
-
-    # validate with Cardinal's own loader (it resolves storage/products relatively)
-    sys.path.insert(0, str(CARDINAL))
-    from Utils import config_loader
-
-    cwd = Path.cwd()
-    os.chdir(CARDINAL)
-    try:
-        loaded = config_loader.load_auto_delivery_config(str(CFG_PATH))
-    finally:
-        os.chdir(cwd)
-    print("  loader ok, sections:", len(loaded.sections()))
+    print(f"  added {added} candidate sections, total {len(cfg.sections())}")
 
 
-def phase_prune(state: dict) -> None:
-    """Drop ✨ Claude sections that no live lot can match any more."""
+def vol_key(millions: float) -> float:
+    """Exact volume key. int() would collapse 1.5 onto 1 and lose a lot id."""
+    return round(float(millions), 3)
+
+
+def live_section_name(fields, title: str) -> str:
+    """Rebuild the exact section name FunPay shows for a lot.
+
+    FunPay glues the quantity and the top-up method onto the short description:
+        <title>, Другое количество, 5кк токенов, Без захода на аккаунт
+        <title>, 5кк токенов, Без захода на аккаунт
+        <title>, Без захода на аккаунт            (no quantity field in the node)
+    The values come from the edit form, which is not cached like the trade page.
+    """
+    parts = [title.strip()]
+    quantity = (fields.fields.get("fields[quantity]") or "").strip()
+    quantity2 = (fields.fields.get("fields[quantity2]") or "").strip()
+    method = (fields.fields.get("fields[method]") or "").strip()
+
+    if quantity:
+        if quantity == "Другое количество":
+            try:
+                rounded = int(float(quantity2.replace(",", ".")))
+            except ValueError:
+                rounded = 0
+            parts.append(f"Другое количество, {rounded}кк токенов")
+        else:
+            parts.append(quantity)
+    if method:
+        parts.append(method)
+    return ", ".join(parts)
+
+
+def apply_lot(acc, lot: dict, images: dict) -> tuple[bool, str]:
+    """Bring one lot to the wanted state. Returns (changed, note).
+
+    Compares against the live edit form, so it is safe to run twice and it does
+    not care what the local state file remembers.
+    """
+    fields = acc.get_lot_fields(lot["lot_id"])
+
+    wanted_image = images.get(lot["image"]) if lot.get("image") else None
+    image_ok = (not wanted_image) or (fields.images == [wanted_image])
+
+    needs = (
+        fields.title_ru.strip() != lot["title_ru"].strip()
+        or fields.title_en.strip() != lot["title_en"].strip()
+        or fields.description_ru.strip() != lot["desc_ru"].strip()
+        or fields.description_en.strip() != lot["desc_en"].strip()
+        or float(fields.price or 0) != float(lot["price"])
+        or not image_ok
+    )
+    if not needs:
+        return False, "already correct"
+
+    quantity, quantity2 = quantity_fields(lot["volume_m"])
+    fields.title_ru = lot["title_ru"]
+    fields.title_en = lot["title_en"]
+    fields.description_ru = lot["desc_ru"]
+    fields.description_en = lot["desc_en"]
+    fields.price = lot["price"]
+    fields._amount = KEYS_PER_LOT
+    if "fields[quantity]" in fields.fields:
+        fields.fields["fields[quantity]"] = quantity
+        fields.fields["fields[quantity2]"] = quantity2
+    if wanted_image:
+        fields.images = [wanted_image]
+
+    acc.save_lot(fields)
+    return True, "saved"
+
+
+def phase_apply(state: dict, spec: dict, only: str | None = None) -> None:
+    """Idempotent pass over every lot: fix whatever does not match the spec."""
+    acc = account()
+    changed = skipped = 0
+    for lot in spec["lots"]:
+        label = f"{lot['family']}:{lot['volume_m']:g}"
+        if only and not label.startswith(only):
+            continue
+        try:
+            did, note = apply_lot(acc, lot, state["images"])
+        except Exception as exc:
+            print(f"  ERROR {label:16} {type(exc).__name__}: {str(exc)[:120]}")
+            time.sleep(3)
+            continue
+        if did:
+            changed += 1
+            print(f"  fixed {label:16} id={lot['lot_id']} price={lot['price']}")
+        else:
+            skipped += 1
+        time.sleep(2.2)
+    print(f"  changed {changed}, already correct {skipped}")
+
+
+def phase_cfg_sync(state: dict, spec: dict) -> None:
+    """Create the exact section every live lot resolves to, and drop the rest.
+
+    Reads the edit form (fresh) instead of the trade page (edge-cached), so the
+    names are right immediately after a rename.
+    """
+    acc = account()
+    backup_path = backup(CFG_PATH)
+    print("  backup:", backup_path.name)
+
+    cfg = read_cfg()
+    template = (HERE / "templates" / "delivery_ru.txt").read_text(encoding="utf-8").rstrip("\n")
+
+    added = 0
+    names = {}
+    for lot in spec["lots"]:
+        fields = acc.get_lot_fields(lot["lot_id"])
+        name = live_section_name(fields, lot["title_ru"])
+        names[(lot["family"], vol_key(lot["volume_m"]))] = name
+        if name in cfg.sections():
+            continue
+        tokens = f"{int(round(lot['volume_m'] * 1_000_000)):,}".replace(",", " ")
+        cfg.add_section(name)
+        cfg.set(name, "response", delivery_text(template, tokens))
+        cfg.set(name, "productsFileName", lot["product_file"])
+        cfg.set(name, "disable", "0")
+        cfg.set(name, "disableAutoRestore", "1")
+        cfg.set(name, "disableAutoDisable", "1")
+        added += 1
+
+    # Everything not needed by a live lot is dead weight and can mis-match later.
+    needed = set(names.values())
+    dead = [s for s in cfg.sections() if s not in needed]
+    for name in dead:
+        cfg.remove_section(name)
+
+    write_cfg(cfg)
+    save_state(state)
+    print(f"  added {added} sections, pruned {len(dead)}, total {len(cfg.sections())}")
+
+
+def phase_prune(state: dict, spec: dict) -> None:
+    """Drop sections that no live lot resolves to any more."""
+    acc = account()
+    nodes = {"claude": 4234, "gpt": 4448, "glm": 4676, "grok": 4629}
+    live = [str(l.description or "").strip()
+            for node in nodes.values() for l in acc.get_my_subcategory_lots(node)]
+
     backup_path = backup(CFG_PATH)
     print("  backup:", backup_path.name)
     cfg = read_cfg()
-    dead = [s for s in cfg.sections() if s.startswith("✨") and "Fable 5.2" in s]
+
+    needed = set()
+    for text in live:
+        for pass_no in range(3):
+            hits = [n for n in cfg.sections()
+                    if (text == n) if pass_no == 0] if pass_no == 0 else []
+            if pass_no == 0:
+                hits = [n for n in cfg.sections() if text == n]
+            elif pass_no == 1:
+                hits = [n for n in cfg.sections() if text.startswith(n)]
+            else:
+                hits = [n for n in cfg.sections() if n in text]
+            if hits:
+                needed.add(max(hits, key=len))
+                break
+
+    dead = [s for s in cfg.sections() if s not in needed]
     for name in dead:
         cfg.remove_section(name)
     write_cfg(cfg)
-    state["pruned"] = len(dead)
-    save_state(state)
     print(f"  pruned {len(dead)} dead sections, total {len(cfg.sections())}")
 
 
@@ -464,7 +588,11 @@ def main() -> None:
     elif phase == "activate":
         phase_activate(state, spec)
     elif phase == "prune":
-        phase_prune(state)
+        phase_prune(state, spec)
+    elif phase == "cfg-sync":
+        phase_cfg_sync(state, spec)
+    elif phase == "apply":
+        phase_apply(state, spec, sys.argv[2] if len(sys.argv) > 2 else None)
     elif phase == "sync":
         phase_sync(state, spec)
     else:

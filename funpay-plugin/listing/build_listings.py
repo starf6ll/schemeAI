@@ -38,24 +38,24 @@ def price_for(millions: float) -> int:
 
 FAMILIES = {
     "claude": {
-        "models": "Claude Fable 5.2 · Opus 5.5 · Sonnet 5.5",
-        "models_en": "Claude Fable 5.2 · Opus 5.5 · Sonnet 5.5",
-        "experimental": True,
+        "emoji": "🌊",
+        "models": "Fable 5.2 ✦ Opus 5.5 ✦ Sonnet 5.5",
+        "models_en": "Fable 5.2 ✦ Opus 5.5 ✦ Sonnet 5.5",
     },
     "gpt": {
-        "models": "GPT-6.2 · Astra · Sol · Terra",
-        "models_en": "GPT-6.2 · Astra · Sol · Terra",
-        "experimental": False,
+        "emoji": "🌠",
+        "models": "GPT-6.2 ✦ Astra ✦ Sol ✦ Terra",
+        "models_en": "GPT-6.2 ✦ Astra ✦ Sol ✦ Terra",
     },
     "glm": {
-        "models": "GLM 5.3 · 5.3 Flash · 5.2",
-        "models_en": "GLM 5.3 · 5.3 Flash · 5.2",
-        "experimental": False,
+        "emoji": "🧊",
+        "models": "GLM 5.3 ✦ 5.3 Flash ✦ 5.2",
+        "models_en": "GLM 5.3 ✦ 5.3 Flash ✦ 5.2",
     },
     "grok": {
+        "emoji": "🌌",
         "models": "Grok 4.7",
         "models_en": "Grok 4.7",
-        "experimental": False,
     },
 }
 
@@ -94,22 +94,14 @@ def product_file(millions: float) -> str:
     return f"APIs_{slug}_tokens.txt"
 
 
-def title_claude_ru(millions: float) -> str:
-    return (f"🌊 {vol_ru(millions)} ТОКЕНОВ【 Fable 5.2 ✦ Opus 5.5 ✦ Sonnet 5.5 】🌊"
+def title_ru(millions: float, emoji: str, models: str) -> str:
+    return (f"{emoji} {vol_ru(millions)} ТОКЕНОВ【 {models} 】{emoji}"
             f"🔑 API-КЛЮЧ 🔑⚡ АВТОВЫДАЧА ⚡🎁 БОНУС +10% 🎁")
 
 
-def title_claude_en(millions: float) -> str:
-    return (f"🌊 {vol_en(millions)} TOKENS【 Fable 5.2 ✦ Opus 5.5 ✦ Sonnet 5.5 】🌊"
+def title_en(millions: float, emoji: str, models: str) -> str:
+    return (f"{emoji} {vol_en(millions)} TOKENS【 {models} 】{emoji}"
             f"🔑 API KEY 🔑⚡ INSTANT DELIVERY ⚡🎁 BONUS +10% 🎁")
-
-
-def title_plain_ru(millions: float, models: str) -> str:
-    return f"✨ {vol_ru(millions)} ТОКЕНОВ | {models} | 🔑 API-КЛЮЧ | ⚡ АВТОВЫДАЧА | 🎁 БОНУС +10%"
-
-
-def title_plain_en(millions: float, models: str) -> str:
-    return f"✨ {vol_en(millions)} TOKENS | {models} | 🔑 UNIFIED API ACCESS | ⚡ INSTANT DELIVERY"
 
 
 def render(name: str, **values: str) -> str:
@@ -119,7 +111,12 @@ def render(name: str, **values: str) -> str:
     return text
 
 
-def live_lot_ids(lots_path: Path | None) -> dict[tuple[str, int], int]:
+def vol_key(millions: float) -> float:
+    """Exact volume key. int() would collapse 1.5 onto 1 and lose a lot id."""
+    return round(float(millions), 3)
+
+
+def live_lot_ids(lots_path: Path | None) -> dict[tuple[str, float], int]:
     """Map (family, volume) -> lot id from the assistant's live snapshot.
 
     Titles arrive through FunPay with extra fields glued on the end
@@ -129,17 +126,11 @@ def live_lot_ids(lots_path: Path | None) -> dict[tuple[str, int], int]:
     if not lots_path or not lots_path.exists():
         return {}
     data = json.loads(lots_path.read_text(encoding="utf-8"))
-    families = {
-        "Fable": "claude",
-        "GPT-6": "gpt",
-        "GLM": "glm",
-        "Grok": "grok",
-    }
     volume_re = re.compile(r"(\d+(?:[.,]\d+)?)\s*(МЛН|МЛРД)", re.IGNORECASE)
     result = {}
     for lot in data["lots"]:
         title = lot["title"]
-        family = next((key for needle, key in families.items() if needle.lower() in title.lower()), None)
+        family = family_of(title)
         if not family:
             continue
         match = volume_re.search(title[:80])
@@ -148,42 +139,42 @@ def live_lot_ids(lots_path: Path | None) -> dict[tuple[str, int], int]:
         millions = float(match.group(1).replace(",", "."))
         if match.group(2).upper() == "МЛРД":
             millions *= 1000
-        result[(family, int(millions))] = int(lot["id"])
+        result[(family, vol_key(millions))] = int(lot["id"])
     return result
+
+
+def family_of(title: str) -> str | None:
+    """Recognise the family in both the old and the new title style."""
+    lowered = title.lower()
+    if "fable" in lowered or "claude" in lowered:
+        return "claude"
+    if "grok" in lowered:
+        return "grok"
+    if "glm" in lowered:
+        return "glm"
+    if "gpt" in lowered:
+        return "gpt"
+    return None
 
 
 def build(lots_path: Path | None) -> dict:
     ids = live_lot_ids(lots_path)
-    claude_ru = render("claude_ru.txt", TOKENS="{TOKENS}", TIER_LINE="{TIER_LINE}")
-    claude_en = render("claude_en.txt", TOKENS="{TOKENS}", TIER_LINE="{TIER_LINE}")
-    generic_ru = render("generic_ru.txt", TOKENS="{TOKENS}")
-    generic_en = render("generic_en.txt", TOKENS="{TOKENS}")
+    desc_ru = render("universal_ru.txt", TOKENS="{TOKENS}")
+    desc_en = render("universal_en.txt", TOKENS="{TOKENS}")
     delivery_ru = render("delivery_ru.txt", TOKENS="{TOKENS}")
 
     lots = []
     for family, meta in FAMILIES.items():
         for millions in VOLUMES:
-            experimental = meta["experimental"]
-            if experimental:
-                title_ru = title_claude_ru(millions)
-                title_en = title_claude_en(millions)
-                desc_ru = claude_ru.replace("{TOKENS}", tokens_ru(millions))
-                desc_en = claude_en.replace("{TOKENS}", tokens_en(millions))
-            else:
-                title_ru = title_plain_ru(millions, meta["models"])
-                title_en = title_plain_en(millions, meta["models_en"])
-                desc_ru = generic_ru.replace("{TOKENS}", tokens_ru(millions))
-                desc_en = generic_en.replace("{TOKENS}", tokens_en(millions))
+            title_text_ru = title_ru(millions, meta["emoji"], meta["models"])
+            title_text_en = title_en(millions, meta["emoji"], meta["models_en"])
 
-            lot_id = ids.get((family, int(millions)))
-            existing = int(millions) in EXISTING_VOLUMES and millions == int(millions)
-            if not existing:
-                action = "create"
-            elif experimental:
+            lot_id = ids.get((family, vol_key(millions)))
+            if lot_id:
+                # Already live — rename/rewrite in place, never duplicate.
                 action = "update"
             else:
-                # Non-Claude families keep their current styling and copy untouched.
-                action = "keep"
+                action = "create"
             lots.append({
                 "family": family,
                 "volume_m": millions,
@@ -192,13 +183,13 @@ def build(lots_path: Path | None) -> dict:
                 "amount": 200,
                 "product_file": product_file(millions),
                 "action": action,
-                "lot_id": lot_id if existing else None,
-                "title_ru": title_ru,
-                "title_en": title_en,
-                "desc_ru": desc_ru,
-                "desc_en": desc_en,
+                "lot_id": lot_id,
+                "title_ru": title_text_ru,
+                "title_en": title_text_en,
+                "desc_ru": desc_ru.replace("{TOKENS}", tokens_ru(millions)),
+                "desc_en": desc_en.replace("{TOKENS}", tokens_en(millions)),
                 "delivery_ru": delivery_ru.replace("{TOKENS}", tokens_ru(millions)),
-                "image": f"claude_{f'{millions:g}'.replace('.', '_')}m.png" if experimental else None,
+                "image": f"claude_{f'{millions:g}'.replace('.', '_')}m.png",
             })
 
     return {

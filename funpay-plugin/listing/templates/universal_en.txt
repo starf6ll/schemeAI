@@ -1,0 +1,28 @@
+🌨️ {TOKENS} tokens for GPT-6.2, Claude Fable 5.2, GLM 5.3, Grok 4.7, DeepSeek V4.1 and other models! Get access to cutting-edge flagship AI models for programming, development, data analysis and everyday tasks.
+
+📌 AVAILABLE MODELS:
+✧ GPT-6.2 Astra + Sol | GPT-6.1 Terra | GPT-6 Luna
+✦ Claude Fable 5.2 | Opus 5.5 | Sonnet 5.5 | Haiku 5.5
+✧ DeepSeek V4 | DeepSeek V4.1 Flash
+✦ And other models!
+
+✅ AFTER PURCHASE YOU RECEIVE:
+✧ 🔑 An API key with {TOKENS} tokens
+✦ 📖 A detailed guide to connection and setup
+✧ 🗃️ A personal dashboard with balance and request history
+✦ 🔓 Compatibility with popular AI clients
+✧ 🎁 A +10% bonus to your total token amount for a 5-star review
+
+⚡ AUTOMATIC DELIVERY:
+The API key and the guide are sent right after a successful payment! Feel free to buy without waiting for my reply
+
+❓ FAQ:
+✦ 🔑 This is an API key, not a subscription. You can use it from your own account in a compatible client.
+✧ 🔒 The API key is intended for personal use. Do not share it with third parties.
+✦ 💻 Supported: Claude Code, Codex CLI, OpenCode, Cursor and other clients.
+✧ 🔗 Supported protocols: OpenAI Chat Completions and Anthropic Messages.
+
+⚠️ IMPORTANT:
+Access is provided through our own API gateway. This is not an official subscription from OpenAI, Anthropic or other model developers.
+
+❓ Still have questions? Message me in the seller chat: I will provide all the information you need.
