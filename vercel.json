@@ -30,6 +30,10 @@
     { "source": "/health", "destination": "/api/gateway?route=/health" },
     { "source": "/api/admin/credit", "destination": "/api/gateway?route=/admin/credit" },
     { "source": "/api/admin/keys", "destination": "/api/gateway?route=/admin/keys" },
+    { "source": "/api/admin/keys/block", "destination": "/api/gateway?route=/admin/block" },
+    { "source": "/api/admin/keys/unblock", "destination": "/api/gateway?route=/admin/unblock" },
+    { "source": "/api/admin/block", "destination": "/api/gateway?route=/admin/block" },
+    { "source": "/api/admin/unblock", "destination": "/api/gateway?route=/admin/unblock" },
     { "source": "/api/admin/notices", "destination": "/api/gateway?route=/admin/notices" },
     { "source": "/api/admin/notices/remove", "destination": "/api/gateway?route=/admin/notices/remove" },
     { "source": "/api/telegram/webhook", "destination": "/api/gateway?route=/telegram/webhook" }
