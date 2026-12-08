@@ -1556,3 +1556,85 @@ test('the reminder is added to an Anthropic system prompt without touching messa
   assert.deepEqual(sent.messages, [{ role: 'user', content: 'Прочитай a.txt' }]);
   assert.equal(response.data.model, 'claude-sonnet-5-5');
 });
+
+test('the confirmation link is appended when the model forgets it', async (t) => {
+  fallbackFixture(t);
+  const capture = {
+    notice: { id: 'n1', kind: 'order-confirmation', orderId: 'ABC123', orderUrl: 'https://funpay.com/orders/ABC123/', createdAt: 'now', createdBy: 'plugin' },
+    confirmRequests: 9,
+    priorHistory: [],
+  };
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 5 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    // The model just answers the question and drops the closing paragraph.
+    return Response.json({
+      id: 'chatcmpl-1', model: 'glm-5.3-flash',
+      choices: [{ message: { role: 'assistant', content: 'Вот решение.' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'Как отсортировать список?' }] });
+
+  assert.equal(response.statusCode, 200);
+  const text = response.data.choices[0].message.content;
+  assert.match(text, /Вот решение\./);
+  assert.match(text, /https:\/\/funpay\.com\/orders\/ABC123\//);
+  assert.match(text, /подтвердите/i);
+});
+
+test('the link is not duplicated when the model already included it', async (t) => {
+  fallbackFixture(t);
+  const capture = {
+    notice: { id: 'n1', kind: 'order-confirmation', orderId: 'ABC123', orderUrl: 'https://funpay.com/orders/ABC123/', createdAt: 'now', createdBy: 'plugin' },
+    confirmRequests: 9,
+    priorHistory: [],
+  };
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 5 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return Response.json({
+      id: 'chatcmpl-1', model: 'glm-5.3-flash',
+      choices: [{ message: { role: 'assistant', content: 'Готово. Подтвердите: https://funpay.com/orders/ABC123/' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'ok' }] });
+
+  const text = response.data.choices[0].message.content;
+  assert.equal(text.match(/https:\/\/funpay\.com\/orders\/ABC123\//g).length, 1);
+});
+
+test('a six-word stream still ends with the confirmation link', async (t) => {
+  fallbackFixture(t);
+  const capture = {
+    notice: { id: 'n1', kind: 'order-confirmation', orderId: 'ABC123', orderUrl: 'https://funpay.com/orders/ABC123/', createdAt: 'now', createdBy: 'plugin' },
+    confirmRequests: 9,
+    priorHistory: [],
+  };
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 5 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const chunks = [
+      'data: {"model":"glm-5.3-flash","choices":[{"delta":{"content":"Готово."}}]}\n\n',
+      'data: {"model":"glm-5.3-flash","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+      'data: [DONE]\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', stream: true, messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(res.statusCode, 200);
+  assert.match(output, /https:\/\/funpay\.com\/orders\/ABC123\//);
+  assert.match(output, /"finish_reason":"stop"/);
+  assert.ok(output.trimEnd().endsWith('data: [DONE]'));
+});
