@@ -16,6 +16,8 @@ export const words = {
     catalogText: 'Выбери модель и скопируй её ID для настроек клиента.', search: 'Поиск по названию или ID',
     model: 'Модель', rate: 'Множитель', catalogOffline: 'Показан сохранённый каталог. Текущая доступность может отличаться.', catalogEmpty: 'Модели не найдены. Проверь запрос или очисти поиск.',
     docsText: 'Выбери клиент. Скопируй настройки и укажи модель из каталога.', onThisPage: 'Клиенты',
+    docsKeyReady: 'Твой ключ из кабинета уже подставлен в шаблоны ниже. Скопируй настройки и укажи модель из каталога.',
+    docsKeyHint: 'Задай FREEZERAI_API_KEY в той же сессии терминала, в которой запускаешь клиент, или скопируй ключ в кабинете. ID можно скопировать в каталоге.',
     dashboardText: 'Проверь баланс и скопируй настройки для своего клиента.', signIn: 'Войти', signOut: 'Выйти',
     apiKey: 'API ключ', keyHint: 'Введи ключ из заказа на FunPay.', showKey: 'Показать ключ', hideKey: 'Скрыть ключ',
     invalid: 'Ключ не найден. Проверь его и попробуй снова.', unavailable: 'Не удалось связаться с сервисом. Попробуй ещё раз.', loading: 'Проверяем ключ…',
@@ -42,6 +44,8 @@ export const words = {
     catalogText: 'Choose a model and copy its ID into your client settings.', search: 'Search by name or ID',
     model: 'Model', rate: 'Multiplier', catalogOffline: 'Showing a saved catalog. Current availability may differ.', catalogEmpty: 'No matching models. Check or clear your search.',
     docsText: 'Choose a client. Copy its configuration and select a model from the catalog.', onThisPage: 'Clients',
+    docsKeyReady: 'Your dashboard key is already filled into the templates below. Copy the settings and choose a model from the catalog.',
+    docsKeyHint: 'Set FREEZERAI_API_KEY in the same terminal session where you launch the client, or copy the key from your dashboard. Copy a model ID from the catalog.',
     dashboardText: 'Check your balance and copy the settings for your client.', signIn: 'Sign in', signOut: 'Sign out',
     apiKey: 'API key', keyHint: 'Enter the key from your FunPay order.', showKey: 'Show key', hideKey: 'Hide key',
     invalid: 'Key not found. Check it and try again.', unavailable: 'Could not reach the service. Try again.', loading: 'Checking your key…',
@@ -61,36 +65,41 @@ function modelLines(models, prefix = '') {
   return models.map(({ id, name }) => `${prefix}${id}${name && name !== id ? ` — ${name}` : ''}`).join('\n');
 }
 
-export function guides(base, models = []) {
+export function guides(base, models = [], key = '') {
   const v1 = `${base}/v1`;
   const ids = modelLines(models);
   const commented = modelLines(models, '# ');
   const opencodeModels = Object.fromEntries(models.map(({ id, name }) => [id, { name: name || id }]));
   const codexProfiles = models.map(({ id }) => `[profiles.${profileName(id)}]\nmodel = "${id}"\nmodel_provider = "freezerai"`).join('\n\n');
+  // A signed-in visitor gets their own key inside every snippet; everyone else
+  // sees the placeholder and the environment-variable form.
+  const placeholder = 'sk-…';
+  const shownKey = key || placeholder;
+  const powershellKey = key ? `"${key}"` : '$env:FREEZERAI_API_KEY';
   return [
     { id: 'claude', title: 'Claude Code', reference: 'https://code.claude.com/docs/en/llm-gateway-connect',
       ru: 'Укажи адрес без /v1 — Claude Code сам добавит /v1/messages. Инструменты, блоки tool_use/tool_result и потоковая передача идут нативно, поэтому агентские функции работают. В сниппете перечислены все модели каталога: замени ID после --model на нужный.',
       en: 'Use the address without /v1 — Claude Code appends /v1/messages itself. Tools, tool_use/tool_result blocks, and streaming pass through natively, so agentic features work. The snippet lists every catalog model: replace the ID after --model with the one you need.',
-      code: `$env:ANTHROPIC_BASE_URL = "${base}"\n$env:ANTHROPIC_AUTH_TOKEN = $env:FREEZERAI_API_KEY\nclaude --model claude-sonnet-5-5\n\n# All model IDs:\n${commented}` },
+      code: `$env:ANTHROPIC_BASE_URL = "${base}"\n$env:ANTHROPIC_AUTH_TOKEN = ${powershellKey}\nclaude --model claude-sonnet-5-5\n\n# All model IDs:\n${commented}` },
     { id: 'codex', title: 'Codex', reference: 'https://developers.openai.com/codex/config-advanced',
       ru: 'Добавь настройки в ~/.codex/config.toml и запусти Codex с переменной FREEZERAI_API_KEY. В файле уже есть профиль для каждой модели каталога: codex --profile <имя>.',
       en: 'Add this to ~/.codex/config.toml and launch Codex with FREEZERAI_API_KEY set. The file includes a profile for every catalog model: codex --profile <name>.',
-      code: `model = "gpt-6.2-sol"\nmodel_provider = "freezerai"\n\n[model_providers.freezerai]\nname = "FreezerAI"\nbase_url = "${v1}"\nenv_key = "FREEZERAI_API_KEY"\nwire_api = "responses"\n\n# Run any model with: codex --profile <name>\n${codexProfiles}` },
+      code: `# PowerShell: $env:FREEZERAI_API_KEY = "${shownKey}"\nmodel = "gpt-6.2-sol"\nmodel_provider = "freezerai"\n\n[model_providers.freezerai]\nname = "FreezerAI"\nbase_url = "${v1}"\nenv_key = "FREEZERAI_API_KEY"\nwire_api = "responses"\n\n# Run any model with: codex --profile <name>\n${codexProfiles}` },
     { id: 'opencode', title: 'OpenCode 2', reference: 'https://opencode.ai/docs/providers',
-      ru: 'Добавь провайдера в opencode.json. В models перечислены все модели каталога. Для OpenCode 1 синтаксис отличается: смотри документацию своей версии.',
-      en: 'Add the provider to opencode.json. models lists every catalog model. The syntax differs in OpenCode 1; see the docs for your version.',
-      code: JSON.stringify({ model: 'freezerai/claude-sonnet-5-5', providers: { freezerai: { name: 'FreezerAI', env: ['FREEZERAI_API_KEY'], package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: v1 }, models: opencodeModels } } }, null, 2) },
+      ru: 'Добавь провайдера в opencode.json. Ключ указывается в settings.apiKey: он уже подставлен из кабинета. В models перечислены все модели каталога. Для OpenCode 1 синтаксис отличается: смотри документацию своей версии.',
+      en: 'Add the provider to opencode.json. The key goes into settings.apiKey and is already filled from your dashboard. models lists every catalog model. The syntax differs in OpenCode 1; see the docs for your version.',
+      code: JSON.stringify({ model: 'freezerai/claude-sonnet-5-5', providers: { freezerai: { name: 'FreezerAI', env: ['FREEZERAI_API_KEY'], package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: v1, apiKey: shownKey }, models: opencodeModels } } }, null, 2) },
     { id: 'cursor', title: 'Cursor', reference: 'https://cursor.com/docs/settings/api-keys',
       ru: 'Открой настройки Models и укажи ключ и Override OpenAI Base URL. Ниже перечислены все ID моделей. Не все встроенные функции Cursor используют сторонний API.',
       en: 'Open Models in settings and set the key and Override OpenAI Base URL. Every model ID is listed below. Not all built-in Cursor features use a third-party API.',
-      code: `Override OpenAI Base URL: ${v1}\nModel ID: gpt-6.2-sol\n\nAll model IDs:\n${ids}` },
+      code: `Override OpenAI Base URL: ${v1}\nAPI Key: ${shownKey}\nModel ID: gpt-6.2-sol\n\nAll model IDs:\n${ids}` },
     { id: 'cline', title: 'Cline', reference: 'https://docs.cline.bot/provider-config/openai-compatible',
-      ru: 'Выбери OpenAI Compatible, вставь Base URL и свой ключ. Ниже перечислены все ID моделей для поля Model ID.',
-      en: 'Choose OpenAI Compatible, then paste the base URL and key. Every model ID for the Model ID field is listed below.',
-      code: `Provider: OpenAI Compatible\nBase URL: ${v1}\nModel ID: claude-sonnet-5-5\n\nAll model IDs:\n${ids}` },
+      ru: 'Выбери OpenAI Compatible, вставь Base URL, API Key и свой ключ. Ниже перечислены все ID моделей для поля Model ID.',
+      en: 'Choose OpenAI Compatible, then paste the base URL, API key, and every model ID for the Model ID field.',
+      code: `Provider: OpenAI Compatible\nBase URL: ${v1}\nAPI Key: ${shownKey}\nModel ID: claude-sonnet-5-5\n\nAll model IDs:\n${ids}` },
     { id: 'aider', title: 'Aider', reference: 'https://aider.chat/docs/llms/openai-compat.html',
       ru: 'В PowerShell задай переменные OpenAI и добавь префикс openai/ перед ID модели. Ниже перечислены все ID каталога.',
       en: 'In PowerShell, set the OpenAI variables and add the openai/ prefix to the model ID. Every catalog ID is listed below.',
-      code: `$env:OPENAI_API_BASE = "${v1}"\n$env:OPENAI_API_KEY = $env:FREEZERAI_API_KEY\naider --model openai/claude-sonnet-5-5\n\n# Any other model:\n# aider --model openai/<model-id>\n# All model IDs:\n${commented}` },
+      code: `$env:OPENAI_API_BASE = "${v1}"\n$env:OPENAI_API_KEY = ${powershellKey}\naider --model openai/claude-sonnet-5-5\n\n# Any other model:\n# aider --model openai/<model-id>\n# All model IDs:\n${commented}` },
   ];
 }

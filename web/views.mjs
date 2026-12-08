@@ -60,12 +60,12 @@ function catalog(w, context) {
 }
 
 function docs(w, context) {
-  const list = guides(context.base, context.models);
+  const list = guides(context.base, context.models, context.key);
   const ru = context.lang === 'ru';
   const syntax = { claude: 'PowerShell', codex: 'TOML', opencode: 'JSON', aider: 'PowerShell' };
   return `${heading(w.docs, w.docsText)}<div class="reference">
     <nav class="reference-nav" aria-label="${w.onThisPage}"><h2>${w.onThisPage}</h2>${list.map(({ id, title }) => `<a href="#${id}">${title}</a>`).join('')}</nav>
-    <div class="reference-body"><aside class="callout">${icon('key')}<span>${ru ? 'Задай FREEZERAI_API_KEY в той же сессии терминала, в которой запускаешь клиент. ID можно скопировать в каталоге.' : 'Set FREEZERAI_API_KEY in the same terminal session where you launch the client. Copy a model ID from the catalog.'}</span></aside>
+    <div class="reference-body"><aside class="callout">${icon('key')}<span>${context.key ? w.docsKeyReady : w.docsKeyHint}</span></aside>
     ${list.map(({ id, title, reference, code, ...text }) => `<article class="guide" id="${id}"><div class="section-title"><h2>${title}</h2><a class="icon-button" data-ripple href="${reference}" aria-label="${ru ? 'Документация' : 'Official docs'}: ${title}">${icon('open_in_new')}</a></div><p>${text[context.lang]}</p><div class="code-panel"><div class="code-tools"><span>${syntax[id] || (ru ? 'Настройки' : 'Settings')}</span>${copyButton(code, w, { compact: true })}</div><pre><code>${escape(code)}</code></pre></div></article>`).join('')}</div>
   </div>`;
 }

@@ -75,6 +75,18 @@ test('snapshot and prerendered pages use the verified catalog without explaining
   }
 });
 
+test('the docs snippets fill the dashboard key for every client', () => {
+  const context = { lang: 'ru', mode: 'openai', base: 'https://api.example.com', models: snapshotModels() };
+  const signedIn = renderPage('docs', { ...context, key: 'sk-GuideKey123' });
+  assert.match(signedIn, /&quot;apiKey&quot;: &quot;sk-GuideKey123&quot;/);
+  assert.match(signedIn, /ANTHROPIC_AUTH_TOKEN = &quot;sk-GuideKey123&quot;/);
+  assert.match(signedIn, /OPENAI_API_KEY = &quot;sk-GuideKey123&quot;/);
+  assert.equal(signedIn.match(/API Key: sk-GuideKey123/g).length, 4);
+  const signedOut = renderPage('docs', context);
+  assert.match(signedOut, /&quot;apiKey&quot;: &quot;sk-…&quot;/);
+  assert.match(signedOut, /ANTHROPIC_AUTH_TOKEN = \$env:FREEZERAI_API_KEY/);
+});
+
 const excluded = [
   { id: 'typesafe/jev-latest' }, { id: 'vendor/gpt-image-2.5' },
   { id: 'model', name: 'GPT Image 2' }, { id: 'model-abiterated' },
@@ -926,6 +938,74 @@ test('admin key creation mints keys only with the admin secret', async (t) => {
   assert.equal(half.statusCode, 200);
   assert.equal(half.data.tokenBalance, 500000);
   assert.equal(String(store.get(`balance:${half.data.keys[0]}`)), '500000');
+});
+
+test('admin block and unblock flip a key without touching the balance', async (t) => {
+  const names = ['KV_REST_API_URL', 'KV_REST_API_TOKEN', 'ADMIN_CREDIT_SECRET'];
+  const vars = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(vars)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.KV_REST_API_URL = 'https://redis.example';
+  process.env.KV_REST_API_TOKEN = 'redis-fixture';
+  process.env.ADMIN_CREDIT_SECRET = 'admin-fixture';
+  const store = new Map();
+  store.set('key:sk-Blockable', JSON.stringify({ status: 'active', createdAt: new Date().toISOString() }));
+  store.set('balance:sk-Blockable', '750000');
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(new URL(url).hostname, 'redis.example');
+    const body = JSON.parse(init.body);
+    function answer(command) {
+      const verb = command[0].toLowerCase();
+      if (verb === 'get') return { result: store.has(command[1]) ? store.get(command[1]) : null };
+      if (verb === 'set') {
+        store.set(command[1], command[2]);
+        return { result: 'OK' };
+      }
+      throw Error(`Unexpected Redis command ${verb}`);
+    }
+    return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+  });
+
+  const forbidden = await request('/api/admin/block', 'POST', {
+    'x-admin-secret': 'wrong', 'content-type': 'application/json',
+  }, { apiKey: 'sk-Blockable' });
+  assert.equal(forbidden.statusCode, 403);
+
+  const blocked = await request('/api/admin/block', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { apiKey: 'sk-Blockable' });
+  assert.equal(blocked.statusCode, 200);
+  assert.equal(blocked.data.action, 'block');
+  assert.equal(blocked.data.updated, 1);
+  assert.equal(blocked.data.keys[0].status, 'blocked');
+  assert.equal(blocked.data.keys[0].balance, 750000);
+  assert.equal(JSON.parse(store.get('key:sk-Blockable')).status, 'blocked');
+  assert.equal(store.get('balance:sk-Blockable'), '750000');
+
+  const denied = await request('/v1/account', 'GET', { authorization: 'Bearer sk-Blockable' });
+  assert.equal(denied.statusCode, 401);
+
+  const unblocked = await request('/api/admin/keys/unblock', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { keys: ['sk-Blockable'] });
+  assert.equal(unblocked.statusCode, 200);
+  assert.equal(unblocked.data.action, 'unblock');
+  assert.equal(unblocked.data.keys[0].status, 'active');
+  assert.equal(JSON.parse(store.get('key:sk-Blockable')).status, 'active');
+
+  const missing = await request('/api/admin/block', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, { apiKey: 'sk-Missing' });
+  assert.equal(missing.statusCode, 404);
+
+  const empty = await request('/api/admin/unblock', 'POST', {
+    'x-admin-secret': 'admin-fixture', 'content-type': 'application/json',
+  }, {});
+  assert.equal(empty.statusCode, 400);
 });
 
 test('admin notices and dashboard acknowledgement follow the key', async (t) => {

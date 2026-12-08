@@ -54,7 +54,7 @@ let feedbackTimer;
 const copyTimers = new WeakMap();
 let selectedDocs = page === 'docs' ? location.hash : '';
 const w = () => words[lang];
-const context = () => ({ lang, mode, base, models });
+const context = () => ({ lang, mode, base, models, key });
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const motionCurve = 'cubic-bezier(.22, 1, .36, 1)';
 
@@ -299,12 +299,14 @@ root.addEventListener('input', (event) => {
 });
 
 async function start() {
-  if (page === 'models' || page === 'dashboard') {
+  if (page === 'models' || page === 'dashboard' || page === 'docs') {
     // Keep the prerendered rows on-screen while loading the same local dataset for search.
     try { models = (await import('/catalog-snapshot.mjs')).default; } catch { /* the unenhanced page still works */ }
   }
   if (lang !== doc.lang) render();
   else updateMode(root.querySelector('[data-endpoint-panel]'));
+  // The prerendered docs ship placeholders; a saved key is injected on load.
+  if (page === 'docs' && key) render();
   if (page === 'models') { updateModels(); loadCatalog(); }
   if (page === 'dashboard' && key) verifyKey(key);
   if (page === 'docs') {

@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { getModels, findModel } from '../lib/catalog.js';
-import { MAX_KEY_MILLIONS, MIN_KEY_MILLIONS, chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory, millionsToTokens, normalizeMillions } from '../lib/auth.js';
+import { MAX_KEY_MILLIONS, MIN_KEY_MILLIONS, blockApiKey, chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory, millionsToTokens, normalizeMillions, unblockApiKey } from '../lib/auth.js';
 import { applyGate, confirmationSuffix, ensureConfirmation, orderGate } from '../lib/confirm-gate.js';
 import { acknowledgeNotice, getNotices, normalizeOrderId, removeNoticesByOrder, setNotice } from '../lib/notices.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
@@ -23,6 +23,10 @@ function pathnameFrom(req) {
   if (path === '/api/telegram/webhook') return '/telegram/webhook';
   if (path === '/api/admin/credit') return '/admin/credit';
   if (path === '/api/admin/keys') return '/admin/keys';
+  if (path === '/api/admin/keys/block') return '/admin/block';
+  if (path === '/api/admin/keys/unblock') return '/admin/unblock';
+  if (path === '/api/admin/block') return '/admin/block';
+  if (path === '/api/admin/unblock') return '/admin/unblock';
   if (path === '/api/admin/notices') return '/admin/notices';
   if (path === '/api/admin/notices/remove') return '/admin/notices/remove';
   return path;
@@ -1353,6 +1357,41 @@ async function handler(req, res) {
         millions,
         tokenBalance: millionsToTokens(millions),
         keys,
+      });
+    } catch (error) {
+      return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
+    }
+  }
+
+  if (path === '/admin/block' || path === '/admin/unblock') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST.' } }, { allow: 'POST' });
+    if (!adminRequestAllowed(req)) return adminForbidden(res, 'Admin key status is forbidden.');
+    try {
+      const body = await readJsonBody(req);
+      const keys = keyList(body.apiKey ?? body.key ?? body.keys ?? body.apiKeys ?? body.text ?? '');
+      if (!keys.length) {
+        return sendJson(res, 400, { error: { message: 'At least one sk-... key is required.', type: 'invalid_request_error' } });
+      }
+      const block = path === '/admin/block';
+      const updated = [];
+      const missing = [];
+      for (const apiKey of keys) {
+        const changed = block ? await blockApiKey(apiKey) : await unblockApiKey(apiKey);
+        const account = changed ? await getAccount(apiKey) : null;
+        if (!account) {
+          missing.push(apiKey);
+          continue;
+        }
+        updated.push({ apiKey, status: account.status, balance: account.balance });
+      }
+      if (!updated.length) return sendJson(res, 404, { error: { message: 'Key not found.', type: 'not_found_error' } });
+      return sendJson(res, 200, {
+        ok: true,
+        action: block ? 'block' : 'unblock',
+        updated: updated.length,
+        missing: missing.length,
+        keys: updated,
+        missingKeys: missing,
       });
     } catch (error) {
       return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
