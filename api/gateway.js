@@ -228,6 +228,55 @@ export function isEmptyCompletion(payload) {
   return true;
 }
 
+// Some upstream models answer a Chat Completions request with a Responses API
+// object instead. Clients would see no `choices` and treat it as an empty answer,
+// so the shape is converted before it is returned.
+export function looksLikeResponses(payload) {
+  return Boolean(payload && typeof payload === 'object'
+    && !Array.isArray(payload.choices)
+    && (payload.object === 'response' || Array.isArray(payload.output)));
+}
+
+export function responsesToChatCompletion(payload, requestedModel) {
+  const parts = [];
+  const toolCalls = [];
+  for (const item of Array.isArray(payload.output) ? payload.output : []) {
+    if (item?.type === 'function_call' || item?.type === 'tool_call') {
+      toolCalls.push({
+        id: item.call_id || item.id || `call_${toolCalls.length}`,
+        type: 'function',
+        function: { name: item.name || 'tool', arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments || {}) },
+      });
+      continue;
+    }
+    for (const block of Array.isArray(item?.content) ? item.content : []) {
+      if (typeof block?.text === 'string' && block.text) parts.push(block.text);
+    }
+  }
+  let text = parts.join('');
+  if (!text && typeof payload.output_text === 'string') text = payload.output_text;
+  return {
+    id: payload.id || `chatcmpl_${Date.now()}`,
+    object: 'chat.completion',
+    created: Number(payload.created_at || payload.created) || Math.floor(Date.now() / 1000),
+    model: requestedModel || payload.model,
+    choices: [{
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: text || (toolCalls.length ? null : ''),
+        ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+      },
+      finish_reason: toolCalls.length ? 'tool_calls' : payload.incomplete_details ? 'length' : 'stop',
+    }],
+    usage: payload.usage || {},
+  };
+}
+
+function normalizeCompletion(payload, requestedModel) {
+  return looksLikeResponses(payload) ? responsesToChatCompletion(payload, requestedModel) : payload;
+}
+
 function fallbackHeaders(fallback) {
   return fallback ? { 'x-freezerai-fallback': fallback.body?.model || fallbackModel() } : {};
 }
@@ -501,7 +550,7 @@ async function proxyStandard(req, res, path, body, apiKey) {
   if ((!upstream.ok && isModelFailure(upstream.status, payload)) || embeddedFailure || emptySuccess) {
     fallback = fallbackRequest(path, body, body.model || model.id);
     const retry = await fetchUpstream(path, fallback.body);
-    const retryPayload = errorPayload(await retry.text());
+    const retryPayload = normalizeCompletion(errorPayload(await retry.text()), body.model);
     // An empty retry is still better than nothing: send our own error rather than
     // an empty 200 the client would treat as a successful answer.
     if (retry.ok && isEmptyCompletion(retryPayload)) {
@@ -512,6 +561,8 @@ async function proxyStandard(req, res, path, body, apiKey) {
     payload = retryPayload;
   }
   if (!upstream.ok) return sendUpstreamError(res, upstream.status, payload);
+  // A model may answer with a Responses object; convert it so `choices` exists.
+  payload = normalizeCompletion(payload, body.model);
   if (fallback || isRoutedModel(body.model)) payload.model = body.model || payload.model;
   const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.choices || payload.output || ''), fallback?.unbilledPromptTokens || 0);
   if (!billed.ok) return sendJson(res, 402, { error: { message: 'The response exceeded the remaining FreezerAI balance.', type: 'insufficient_quota', code: 'balance_exhausted' } });

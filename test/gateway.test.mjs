@@ -1273,3 +1273,28 @@ test('a stream that ends without content is retried on the fallback', async (t) 
   assert.equal(res.headers['x-freezerai-fallback'], 'glm-5.3-flash');
   assert.match(output, /"content":"ok"/);
 });
+
+test('a Responses object on chat completions is converted to choices', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'gpt-6-sol', name: 'GPT 6 Sol', multiplier: 5 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return Response.json({
+      id: 'resp_1', object: 'response', model: 'gpt-6-sol', status: 'completed',
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] }],
+      usage: { prompt_tokens: 14, completion_tokens: 2, total_tokens: 16 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-sol', messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.data.object, 'chat.completion');
+  assert.equal(response.data.choices[0].message.content, 'OK');
+  assert.equal(response.data.choices[0].finish_reason, 'stop');
+  assert.equal(response.data.model, 'gpt-6-sol');
+  assert.equal(response.headers['x-freezerai-fallback'], undefined);
+});
