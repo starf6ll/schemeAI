@@ -71,7 +71,17 @@ async function readJsonBody(req) {
     bytes = Buffer.concat(chunks);
   }
   if (!bytes.length) return {};
-  const raw = decodeRequestBody(bytes, req.headers?.['content-encoding']).toString('utf8');
+  const encoding = req.headers?.['content-encoding'];
+  if (encoding) {
+    // Vercel can hand a compressed body over as a utf8 string, which corrupts the
+    // binary bytes; the latin1 view preserves them, so both are tried.
+    const candidates = [bytes];
+    if (typeof parsed === 'string') candidates.push(Buffer.from(parsed, 'latin1'));
+    for (const candidate of candidates) {
+      try { return JSON.parse(decodeRequestBody(candidate, encoding).toString('utf8')); } catch { /* next view */ }
+    }
+  }
+  const raw = bytes.toString('utf8');
   try { return JSON.parse(raw); } catch { throw new Error('Request body must be valid JSON'); }
 }
 
