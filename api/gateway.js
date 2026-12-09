@@ -54,12 +54,14 @@ function decodeRequestBody(bytes, encoding) {
 
 async function readJsonBody(req) {
   let parsed;
+  let getterFailed = false;
   try {
     parsed = req.body;
   } catch {
     // Vercel parses JSON for us and its getter throws when the payload is not
-    // valid JSON. Without this the client would get a misleading 502.
-    throw new Error('Request body must be valid JSON');
+    // valid JSON. The raw stream may still be readable, so try it before giving
+    // up: compressed bodies land here.
+    getterFailed = true;
   }
   if (parsed && typeof parsed === 'object' && !Buffer.isBuffer(parsed)) return parsed;
   let bytes;
@@ -67,10 +69,15 @@ async function readJsonBody(req) {
   else if (typeof parsed === 'string') bytes = Buffer.from(parsed, 'utf8');
   else {
     const chunks = [];
-    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    if (typeof req[Symbol.asyncIterator] === 'function') {
+      for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
     bytes = Buffer.concat(chunks);
   }
-  if (!bytes.length) return {};
+  if (!bytes.length) {
+    if (getterFailed) throw new Error('Request body must be valid JSON');
+    return {};
+  }
   const encoding = req.headers?.['content-encoding'];
   if (encoding) {
     // Vercel can hand a compressed body over as a utf8 string, which corrupts the
