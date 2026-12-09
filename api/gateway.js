@@ -5,7 +5,17 @@ import { MAX_KEY_MILLIONS, MIN_KEY_MILLIONS, blockApiKey, chargeUsage, createApi
 import { applyGate, confirmationSuffix, ensureConfirmation, GateScrubber, orderGate, scrubGateText } from '../lib/confirm-gate.js';
 import { acknowledgeNotice, getNotices, normalizeOrderId, removeNoticesByOrder, setNotice } from '../lib/notices.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
-import { hasUpstreamKey, keyFailureCooldown, parkUpstreamKey, unparkUpstreamKey, upstreamKeyPlan } from '../lib/upstream-keys.js';
+import {
+  clearUpstreamOverride,
+  hasUpstreamKey,
+  keyFailureCooldown,
+  parkUpstreamKey,
+  refreshUpstreamOverride,
+  saveUpstreamOverride,
+  unparkUpstreamKey,
+  upstreamBaseUrlOverride,
+  upstreamKeyPlan,
+} from '../lib/upstream-keys.js';
 
 const jsonHeaders = {
   'content-type': 'application/json; charset=utf-8',
@@ -140,7 +150,8 @@ export function sanitizeChatBody(body) {
 }
 
 function upstreamBase() {
-  return (process.env.UPSTREAM_BASE_URL || 'https://api.etage.one/v1').replace(/\/$/, '');
+  const hot = upstreamBaseUrlOverride();
+  return (hot || process.env.UPSTREAM_BASE_URL || 'https://api.etage.one/v1').replace(/\/$/, '');
 }
 
 // The configured base already ends in /v1, so a gateway route must lose its own /v1 prefix.
@@ -428,6 +439,13 @@ function adminRequestAllowed(req) {
   return adminSecretMatches(provided);
 }
 
+function maskSecret(value) {
+  const text = String(value || '');
+  if (!text) return '';
+  if (text.length <= 10) return `${text.slice(0, 2)}…`;
+  return `${text.slice(0, 6)}…${text.slice(-3)}`;
+}
+
 function keyList(value) {
   const text = Array.isArray(value) ? value.join('\n') : String(value || '');
   const keys = text.split(/[\s,;]+/).map((key) => key.trim()).filter(Boolean);
@@ -550,38 +568,60 @@ function commonUpstreamHeaders(key) {
 // round-robin, a key-specific failure parks that key and the request is retried
 // with the next one, and a response that is not about the key is returned as is
 // so the normal fallback rules still apply.
-async function fetchUpstreamWithRotation(url, payload, headersFor) {
-  const plan = upstreamKeyPlan();
-  if (!plan.length) return fetch(url, { method: 'POST', headers: headersFor(null), body: payload });
-
+//
+// `urlFor` is a function so the base URL can change after the runtime override is
+// loaded: an expired env key must not be able to keep the gateway at 401.
+async function fetchUpstreamWithRotation(urlFor, payload, headersFor) {
+  const tried = new Set();
   let lastResponse = null;
   let lastError = null;
-  for (const key of plan) {
-    let response;
-    try {
-      response = await fetch(url, { method: 'POST', headers: headersFor(key), body: payload });
-    } catch (error) {
-      lastError = error;
-      parkUpstreamKey(key, 60_000);
-      continue;
+
+  const attempt = async (keys) => {
+    for (const key of keys) {
+      if (tried.has(key)) continue;
+      tried.add(key);
+      let response;
+      try {
+        response = await fetch(urlFor(), { method: 'POST', headers: headersFor(key), body: payload });
+      } catch (error) {
+        lastError = error;
+        parkUpstreamKey(key, 60_000);
+        continue;
+      }
+      if (response.ok) {
+        unparkUpstreamKey(key);
+        response._freezeraiKey = key;
+        return response;
+      }
+      let message = '';
+      try { message = upstreamText(errorPayload(await response.clone().text())); } catch { /* unreadable body */ }
+      const cooldown = keyFailureCooldown(response.status, message);
+      if (!cooldown) {
+        response._freezeraiKey = key;
+        return response;
+      }
+      parkUpstreamKey(key, cooldown);
+      lastResponse = response;
     }
-    if (response.ok) {
-      unparkUpstreamKey(key);
-      response._freezeraiKey = key;
-      return response;
-    }
-    let message = '';
-    try { message = upstreamText(errorPayload(await response.clone().text())); } catch { /* unreadable body */ }
-    const cooldown = keyFailureCooldown(response.status, message);
-    if (!cooldown) {
-      response._freezeraiKey = key;
-      return response;
-    }
-    parkUpstreamKey(key, cooldown);
-    lastResponse = response;
+    return null;
+  };
+
+  const first = await attempt(upstreamKeyPlan());
+  if (first) return first;
+
+  // Every key was rejected for a key-specific reason: reload the runtime override
+  // once (normally cached) and retry with the installed key.
+  const hot = await refreshUpstreamOverride();
+  if (hot.keys.length) {
+    const second = await attempt(upstreamKeyPlan());
+    if (second) return second;
   }
-  if (lastResponse) return lastResponse;
-  throw lastError || new Error('No upstream key is available');
+  if (lastResponse || lastError) {
+    if (lastResponse) return lastResponse;
+    throw lastError;
+  }
+  // No key configured at all: let the upstream answer, the caller maps the error.
+  return fetch(urlFor(), { method: 'POST', headers: headersFor(null), body: payload });
 }
 
 // The gate only rewrites the model and adds a system block; the buyer's own messages
@@ -600,7 +640,7 @@ async function fetchUpstream(path, body, gate = null) {
     if (gate.active) payload = { ...payload, model: fallbackModelFor(body.model) };
   }
   return fetchUpstreamWithRotation(
-    upstreamUrl(path),
+    () => upstreamUrl(path),
     JSON.stringify(routeBody(sanitizeChatBody(payload))),
     (key) => commonUpstreamHeaders(key || process.env.ETAGE_API_KEY),
   );
@@ -741,7 +781,7 @@ async function fetchUpstreamAnthropic(path, body, req, gate = null) {
     if (gate.active) payload = { ...payload, model: fallbackModelFor(body.model) };
   }
   return fetchUpstreamWithRotation(
-    upstreamUrl(path),
+    () => upstreamUrl(path),
     JSON.stringify(routeBody(payload)),
     (key) => anthropicHeaders(req, key || process.env.ETAGE_API_KEY),
   );
@@ -1464,6 +1504,10 @@ async function handler(req, res) {
   }
   if (path === '/health') return sendJson(res, 200, { ok: true, service: 'freezerai' });
 
+  // A replacement upstream key can be installed without env access. Load it before
+  // the configuration checks so a deployment with an empty env still serves traffic.
+  if (!hasUpstreamKey()) await refreshUpstreamOverride();
+
   if (path === '/site-data/models' && req.method === 'GET') {
     const models = await getModels();
     return sendJson(res, 200, {
@@ -1501,6 +1545,49 @@ async function handler(req, res) {
       return sendJson(res, 200, { ok: true, removed });
     } catch (error) {
       return sendJson(res, 400, { error: { message: error.message, type: 'invalid_request_error' } });
+    }
+  }
+
+  if (path === '/admin/upstream') {
+    if (!adminRequestAllowed(req)) return adminForbidden(res, 'Upstream key management is forbidden.');
+    try {
+      if (req.method === 'GET') {
+        const hot = await refreshUpstreamOverride({ force: true });
+        return sendJson(res, 200, {
+          ok: true,
+          keys: hot.keys.map(maskSecret),
+          count: hot.keys.length,
+          baseUrl: hot.baseUrl || null,
+          replaceEnv: hot.replaceEnv,
+          envKeys: keyList(process.env.ETAGE_API_KEY).length + keyList(process.env.ETAGE_API_KEYS).length,
+        });
+      }
+      if (req.method !== 'POST') {
+        return sendJson(res, 405, { error: { message: 'Use GET or POST.' } }, { allow: 'GET, POST' });
+      }
+      const body = await readJsonBody(req);
+      if (body.clear === true || body.reset === true) {
+        const cleared = await clearUpstreamOverride();
+        return sendJson(res, 200, { ok: true, cleared: true, ...cleared });
+      }
+      const keys = keyList(body.apiKey ?? body.key ?? body.keys ?? body.apiKeys ?? '');
+      const baseUrl = String(body.baseUrl || '').trim();
+      if (!keys.length && !baseUrl) {
+        return sendJson(res, 400, { error: { message: 'apiKey or baseUrl is required.', type: 'invalid_request_error' } });
+      }
+      if (baseUrl && !/^https?:\/\/[^\s/]+/i.test(baseUrl)) {
+        return sendJson(res, 400, { error: { message: 'baseUrl must be an http(s) URL.', type: 'invalid_request_error' } });
+      }
+      const saved = await saveUpstreamOverride({ keys, baseUrl, replaceEnv: body.replaceEnv !== false });
+      return sendJson(res, 200, {
+        ok: true,
+        keys: saved.keys.map(maskSecret),
+        count: saved.keys.length,
+        baseUrl: saved.baseUrl || null,
+        replaceEnv: saved.replaceEnv,
+      });
+    } catch (error) {
+      return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
     }
   }
 

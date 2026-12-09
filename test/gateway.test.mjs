@@ -346,6 +346,85 @@ test('a non-stream answer that costs more than the balance is refused and charge
   assert.equal(state.history[0].tokens, 100);
 });
 
+test('an expired env key is replaced by a runtime key without a redeploy', async (t) => {
+  fallbackFixture(t);
+  resetUpstreamKeys();
+  t.after(resetUpstreamKeys);
+  process.env.ETAGE_API_KEY = 'dead-fixture';
+  const state = { balance: 1_000_000, hotReads: 0, upstreamAuth: [] };
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') {
+      const body = JSON.parse(init.body);
+      function answer(command) {
+        const verb = command[0].toLowerCase();
+        if (verb === 'eval') {
+          if (String(command[1]).includes('DECRBY')) {
+            state.balance -= Number(command[4]);
+            return { result: state.balance };
+          }
+          if (command[3] === 'history:sk-Fixture') return { result: 1 };
+          if (command[3] === 'confirm:requests:sk-Fixture') return { result: 1 };
+          throw Error(`Unexpected Redis key ${command[3]}`);
+        }
+        if (verb !== 'get') throw Error(`Unexpected Redis command ${verb}`);
+        if (command[1] === 'upstream:hot-keys') {
+          state.hotReads += 1;
+          return { result: JSON.stringify({ keys: ['sk-HotKey123'], replaceEnv: true }) };
+        }
+        if (command[1] === 'config:charge-rate') return { result: null };
+        if (command[1] === 'catalog:models') return { result: JSON.stringify([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }]) };
+        if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
+        if (command[1] === 'balance:sk-Fixture') return { result: String(state.balance) };
+        if (command[1] === 'notice:sk-Fixture') return { result: null };
+        if (command[1] === 'confirm:requests:sk-Fixture') return { result: null };
+        throw Error(`Unexpected Redis key ${command[1]}`);
+      }
+      return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+    }
+    assert.equal(url, 'https://upstream.example/v1/chat/completions');
+    state.upstreamAuth.push(String(init.headers.authorization || ''));
+    if (init.headers.authorization !== 'Bearer sk-HotKey123') {
+      return Response.json({ error: { message: 'invalid api key' } }, { status: 401 });
+    }
+    return Response.json({
+      id: 'chatcmpl-hot', model: 'gpt-6-astra',
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-astra', messages: [{ role: 'user', content: 'hi' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(state.upstreamAuth, ['Bearer dead-fixture', 'Bearer sk-HotKey123']);
+  assert.ok(state.hotReads >= 1);
+});
+
+test('runtime upstream key management requires the admin secret and never echoes the key', async (t) => {
+  fallbackFixture(t);
+  const secret = process.env.ADMIN_CREDIT_SECRET;
+  t.after(() => {
+    if (secret === undefined) delete process.env.ADMIN_CREDIT_SECRET;
+    else process.env.ADMIN_CREDIT_SECRET = secret;
+  });
+  delete process.env.ADMIN_CREDIT_SECRET;
+  assert.equal((await request('/admin/upstream', 'POST', {}, { apiKey: 'sk-test' })).statusCode, 403);
+
+  process.env.ADMIN_CREDIT_SECRET = 'admin-fixture';
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(new URL(url).hostname, 'redis.example');
+    const body = JSON.parse(init.body);
+    const answer = () => ({ result: 'OK' });
+    return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer());
+  });
+  const saved = await request('/admin/upstream', 'POST', { 'x-admin-secret': 'admin-fixture' }, { apiKey: 'sk-HotKey12345' });
+  assert.equal(saved.statusCode, 200);
+  assert.deepEqual(saved.data.keys, ['sk-Hot…345']);
+  assert.equal(saved.data.count, 1);
+});
+
 test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t) => {
   const names = ['ETAGE_API_KEY', 'UPSTREAM_BASE_URL', 'KV_REST_API_URL', 'KV_REST_API_TOKEN'];
   const vars = Object.fromEntries(names.map((name) => [name, process.env[name]]));
