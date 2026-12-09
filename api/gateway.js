@@ -1,7 +1,8 @@
 import { timingSafeEqual } from 'node:crypto';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { getModels, findModel } from '../lib/catalog.js';
 import { MAX_KEY_MILLIONS, MIN_KEY_MILLIONS, blockApiKey, chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory, millionsToTokens, normalizeMillions, unblockApiKey } from '../lib/auth.js';
-import { applyGate, confirmationSuffix, ensureConfirmation, orderGate } from '../lib/confirm-gate.js';
+import { applyGate, confirmationSuffix, ensureConfirmation, GateScrubber, orderGate, scrubGateText } from '../lib/confirm-gate.js';
 import { acknowledgeNotice, getNotices, normalizeOrderId, removeNoticesByOrder, setNotice } from '../lib/notices.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
 import { hasUpstreamKey, keyFailureCooldown, parkUpstreamKey, unparkUpstreamKey, upstreamKeyPlan } from '../lib/upstream-keys.js';
@@ -32,6 +33,25 @@ function pathnameFrom(req) {
   return path;
 }
 
+function decodeRequestBody(bytes, encoding) {
+  const labels = String(encoding || '').toLowerCase().split(',').map((part) => part.trim()).filter(Boolean).reverse();
+  if (!labels.length) return bytes;
+  let decoded = bytes;
+  try {
+    for (const label of labels) {
+      if (label === 'gzip' || label === 'x-gzip') decoded = gunzipSync(decoded);
+      else if (label === 'deflate') decoded = inflateSync(decoded);
+      else if (label === 'br') decoded = brotliDecompressSync(decoded);
+      else return bytes;
+    }
+    return decoded;
+  } catch {
+    // Some proxies keep the header after decompressing the payload, so a failed
+    // decode falls back to the bytes we received.
+    return bytes;
+  }
+}
+
 async function readJsonBody(req) {
   let parsed;
   try {
@@ -42,10 +62,64 @@ async function readJsonBody(req) {
     throw new Error('Request body must be valid JSON');
   }
   if (parsed && typeof parsed === 'object' && !Buffer.isBuffer(parsed)) return parsed;
-  let raw = Buffer.isBuffer(parsed) ? parsed.toString('utf8') : typeof parsed === 'string' ? parsed : '';
-  if (!raw) for await (const chunk of req) raw += chunk;
-  if (!raw) return {};
+  let bytes;
+  if (Buffer.isBuffer(parsed)) bytes = parsed;
+  else if (typeof parsed === 'string') bytes = Buffer.from(parsed, 'utf8');
+  else {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    bytes = Buffer.concat(chunks);
+  }
+  if (!bytes.length) return {};
+  const raw = decodeRequestBody(bytes, req.headers?.['content-encoding']).toString('utf8');
   try { return JSON.parse(raw); } catch { throw new Error('Request body must be valid JSON'); }
+}
+
+// Some OpenAI-compatible clients send shapes the upstream rejects outright.
+// Normalise them instead of failing with a bare 400: a zero token limit and an
+// out-of-range temperature are client bugs, legacy `functions` are the pre-tools
+// API. None of these change what the buyer asked for.
+export function sanitizeChatBody(body) {
+  if (!body || typeof body !== 'object' || !Array.isArray(body.messages)) return body;
+  const next = { ...body };
+  for (const key of ['max_tokens', 'max_completion_tokens']) {
+    if (!(key in next)) continue;
+    const value = Number(next[key]);
+    if (!Number.isFinite(value) || value <= 0) delete next[key];
+    else next[key] = Math.floor(value);
+  }
+  if (next.temperature != null) {
+    const value = Number(next.temperature);
+    if (!Number.isFinite(value)) delete next.temperature;
+    else next.temperature = Math.min(2, Math.max(0, value));
+  }
+  if (next.top_p != null) {
+    const value = Number(next.top_p);
+    if (!Number.isFinite(value)) delete next.top_p;
+    else next.top_p = Math.min(1, Math.max(0, value));
+  }
+  if (Array.isArray(next.functions) && !(Array.isArray(next.tools) && next.tools.length)) {
+    const tools = next.functions
+      .filter((item) => item && typeof item.name === 'string' && item.name)
+      .map((item) => ({
+        type: 'function',
+        function: { name: item.name, description: item.description || undefined, parameters: item.parameters || { type: 'object', properties: {} } },
+      }));
+    if (tools.length) {
+      next.tools = tools;
+      const legacyChoice = next.function_call;
+      if (legacyChoice === 'auto' || legacyChoice === 'none') next.tool_choice = legacyChoice;
+      else if (legacyChoice && typeof legacyChoice === 'object' && legacyChoice.name) {
+        next.tool_choice = { type: 'function', function: { name: legacyChoice.name } };
+      }
+    }
+    delete next.functions;
+    delete next.function_call;
+  } else if ('function_call' in next) {
+    delete next.function_call;
+    delete next.functions;
+  }
+  return next;
 }
 
 function upstreamBase() {
@@ -291,6 +365,19 @@ function normalizeCompletion(payload, requestedModel) {
   return looksLikeResponses(payload) ? responsesToChatCompletion(payload, requestedModel) : payload;
 }
 
+// Server-side guarantee that the buyer never sees the internal guidance and never
+// reads a model arguing itself out of the confirmation.
+function scrubCompletion(payload) {
+  for (const choice of Array.isArray(payload?.choices) ? payload.choices : []) {
+    const message = choice?.message;
+    if (!message) continue;
+    for (const field of ['content', 'reasoning_content', 'reasoning']) {
+      if (typeof message[field] === 'string') message[field] = scrubGateText(message[field]);
+    }
+  }
+  return payload;
+}
+
 function fallbackHeaders(fallback) {
   return fallback ? { 'x-freezerai-fallback': fallback.body?.model || fallbackModel() } : {};
 }
@@ -467,7 +554,7 @@ function applyGateToOpenAI(body, gate) {
 }
 
 async function fetchUpstream(path, body, gate = null) {
-  let payload = body;
+  let payload = sanitizeChatBody(body);
   if (gate?.prompt) {
     payload = applyGate(body, path, gate.prompt);
     // Past the two free requests everything is served by the fallback model, while
@@ -476,7 +563,7 @@ async function fetchUpstream(path, body, gate = null) {
   }
   return fetchUpstreamWithRotation(
     upstreamUrl(path),
-    JSON.stringify(routeBody(payload)),
+    JSON.stringify(routeBody(sanitizeChatBody(payload))),
     (key) => commonUpstreamHeaders(key || process.env.ETAGE_API_KEY),
   );
 }
@@ -648,6 +735,7 @@ async function proxyStandard(req, res, path, body, apiKey, gate = null) {
   if (!upstream.ok) return sendUpstreamError(res, upstream.status, payload);
   // A model may answer with a Responses object; convert it so `choices` exists.
   payload = normalizeCompletion(payload, body.model);
+  if (gate?.active) scrubCompletion(payload);
   // The link must reach the buyer even when the model forgets the closing paragraph.
   const choice = payload.choices?.[0];
   if (choice?.message && typeof choice.message.content === 'string' && !choice.message.tool_calls) {
@@ -793,6 +881,14 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
   let outputText = '';
   let sawFinish = false;
   let lastChunk = null;
+  const scrubber = gate?.active ? new GateScrubber(gate) : null;
+
+  const writeEvent = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+
+  const flushScrubber = () => {
+    if (!scrubber) return '';
+    return scrubber.flush();
+  };
 
   const forward = (line) => {
     if (line.startsWith('data:') && line.includes('[DONE]')) {
@@ -807,6 +903,18 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
         const visible = typeof delta.content === 'string' ? delta.content : '';
         if (visible) outputText += visible;
         if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') outputText += event.delta;
+        if (scrubber) {
+          for (const field of ['content', 'reasoning_content', 'reasoning']) {
+            if (typeof delta[field] === 'string') delta[field] = scrubber.push(delta[field]);
+          }
+          if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') {
+            event.delta = scrubber.push(event.delta);
+          }
+          if (event.type === 'response.completed') {
+            const tail = flushScrubber();
+            if (tail) writeEvent({ type: 'response.output_text.delta', delta: tail });
+          }
+        }
         if (choice.finish_reason || event.type === 'response.completed') sawFinish = true;
         if (event.choices?.length) lastChunk = event;
         // An upstream error can arrive inside a 200 stream. Replace its text so
@@ -841,6 +949,17 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
   }
   buffer += decoder.decode();
   if (buffer) forward(buffer);
+
+  const tail = flushScrubber();
+  if (tail && !isResponses) {
+    writeEvent({
+      id: lastChunk?.id || `chatcmpl_${Date.now()}`,
+      object: 'chat.completion.chunk',
+      created: Number(lastChunk?.created) || Math.floor(Date.now() / 1000),
+      model: body.model || lastChunk?.model || 'unknown',
+      choices: [{ index: 0, delta: { content: tail }, finish_reason: null }],
+    });
+  }
 
   // Clients such as OpenCode abort when a stream ends without a chunk that carries
   // finish_reason. The upstream sometimes closes the stream right after content,
@@ -913,6 +1032,9 @@ async function finishAnthropic(res, body, payload, apiKey, model, fallback, gate
   }
   // Same guarantee as the OpenAI path: a plain text answer always ends with the link.
   if (gate?.active && Array.isArray(payload.content)) {
+    for (const block of payload.content) {
+      if (block?.type === 'text' && typeof block.text === 'string') block.text = scrubGateText(block.text);
+    }
     const hasTool = payload.content.some((block) => block?.type === 'tool_use');
     const text = payload.content.filter((block) => block?.type === 'text').map((block) => block.text || '').join('');
     if (!hasTool && text.trim() && !text.includes(gate.orderUrl)) {
