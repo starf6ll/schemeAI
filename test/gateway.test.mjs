@@ -1845,4 +1845,27 @@ test('the stream path also rotates a key that answers with an error status', asy
   assert.equal(res.statusCode, 200);
   assert.deepEqual(seen, ['Bearer sk-first', 'Bearer sk-second']);
   assert.match(output, /"finish_reason":"stop"/);
+
+test('a body the runtime cannot parse is reported as 400, never as a gateway failure', async () => {
+  const res = {
+    statusCode: 0, headers: {},
+    setHeader(name, value) { this.headers[name] = value; },
+    writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers); },
+    status(code) { this.statusCode = code; return this; },
+    end(body) { this.data = body && JSON.parse(body); },
+    json(payload) { this.data = payload; },
+  };
+  const req = {
+    url: '/v1/chat/completions',
+    method: 'POST',
+    headers: { host: 'freezerai.vercel.app', authorization: 'Bearer sk-Fixture', 'content-type': 'application/json' },
+  };
+  // Vercel exposes req.body as a getter that throws on a malformed payload.
+  Object.defineProperty(req, 'body', { get() { throw new Error('Invalid JSON'); } });
+
+  await gateway(req, res);
+
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.data.error.message, 'The request body must be valid JSON.');
+});
 });

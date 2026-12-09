@@ -33,9 +33,17 @@ function pathnameFrom(req) {
 }
 
 async function readJsonBody(req) {
-  if (req.body && typeof req.body === 'object') return req.body;
-  let raw = '';
-  for await (const chunk of req) raw += chunk;
+  let parsed;
+  try {
+    parsed = req.body;
+  } catch {
+    // Vercel parses JSON for us and its getter throws when the payload is not
+    // valid JSON. Without this the client would get a misleading 502.
+    throw new Error('Request body must be valid JSON');
+  }
+  if (parsed && typeof parsed === 'object' && !Buffer.isBuffer(parsed)) return parsed;
+  let raw = Buffer.isBuffer(parsed) ? parsed.toString('utf8') : typeof parsed === 'string' ? parsed : '';
+  if (!raw) for await (const chunk of req) raw += chunk;
   if (!raw) return {};
   try { return JSON.parse(raw); } catch { throw new Error('Request body must be valid JSON'); }
 }
@@ -1262,53 +1270,6 @@ async function handler(req, res) {
   }
   if (path === '/health') return sendJson(res, 200, { ok: true, service: 'freezerai' });
 
-  // Temporary upstream probe: reports what the provider actually answers, so an
-  // outage can be told apart from a configuration mistake. Secret-guarded.
-  if (path === '/admin/diagnose') {
-    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST.' } }, { allow: 'POST' });
-    const provided = headerValue(req.headers['x-admin-secret']) || String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i)?.[1];
-    if (!adminSecretMatches(provided)) {
-      return sendJson(res, 403, { error: { message: 'Forbidden.', type: 'permission_error' } });
-    }
-    const plan = upstreamKeyPlan();
-    const key = plan[0] || process.env.ETAGE_API_KEY || '';
-    const base = upstreamBase();
-    const report = { keys: plan.length, base, keyLength: String(key).length };
-    try {
-      const response = await fetch(`${base}/models`, { headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' } });
-      const text = await response.text();
-      report.get = { status: response.status, contentType: response.headers.get('content-type'), length: text.length };
-    } catch (error) {
-      report.get = { error: error.name, message: error.message, code: error?.cause?.code, cause: String(error?.cause || '') };
-    }
-    try {
-      const response = await fetch(`${base}/chat/completions`, {
-        method: 'POST',
-        headers: commonUpstreamHeaders(key),
-        body: JSON.stringify({ model: fallbackModel(), messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 }),
-      });
-      const text = await response.text();
-      report.post = { status: response.status, contentType: response.headers.get('content-type'), length: text.length, preview: text.slice(0, 300) };
-    } catch (error) {
-      report.post = { error: error.name, message: error.message, code: error?.cause?.code, cause: String(error?.cause || '') };
-    }
-    try {
-      const response = await fetchUpstream('/v1/chat/completions', { model: fallbackModel(), messages: [{ role: 'user', content: 'Say hi' }], max_tokens: 4096 });
-      const text = await response.text();
-      report.gatewayChat = { status: response.status, keyed: Boolean(response._freezeraiKey), length: text.length, body: text.slice(0, 1500) };
-    } catch (error) {
-      report.gatewayChat = { error: error.name, message: error.message, code: error?.cause?.code, cause: String(error?.cause || '') };
-    }
-    try {
-      const response = await fetchUpstreamAnthropic('/messages', { model: 'claude-sonnet-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'Say hi' }] }, { headers: {} });
-      const text = await response.text();
-      report.gatewayAnthropic = { status: response.status, length: text.length, preview: text.slice(0, 240) };
-    } catch (error) {
-      report.gatewayAnthropic = { error: error.name, message: error.message, code: error?.cause?.code, cause: String(error?.cause || '') };
-    }
-    return sendJson(res, 200, report);
-  }
-
   if (path === '/site-data/models' && req.method === 'GET') {
     const models = await getModels();
     return sendJson(res, 200, {
@@ -1524,12 +1485,6 @@ async function handler(req, res) {
     }
     if (error?.message === 'Request body is too large') {
       return sendJson(res, 413, { error: { message: 'The request is too large. Reduce the message size and try again.', type: 'invalid_request_error' } });
-    }
-    if (adminSecretMatches(headerValue(req.headers['x-admin-secret']))) {
-      return sendJson(res, 502, {
-        error: { message: 'The service is temporarily unavailable. Please try again later.', type: 'api_error' },
-        debug: { name: error?.name, message: error?.message, cause: String(error?.cause || error?.cause?.code || ''), stack: String(error?.stack || '').split('\n').slice(0, 5) },
-      });
     }
     return sendJson(res, 502, { error: { message: 'The service is temporarily unavailable. Please try again later.', type: 'api_error' } });
   }
