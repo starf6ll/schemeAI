@@ -40,6 +40,7 @@ function pathnameFrom(req) {
   if (path === '/api/admin/unblock') return '/admin/unblock';
   if (path === '/api/admin/notices') return '/admin/notices';
   if (path === '/api/admin/notices/remove') return '/admin/notices/remove';
+  if (path === '/api/admin/upstream') return '/admin/upstream';
   return path;
 }
 
