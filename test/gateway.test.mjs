@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import gateway, { impersonationPrompt, upstreamUrl, UNCENSORED_ROUTES } from '../api/gateway.js';
 import { blockApiKey, estimateTokens, getChargeRate, setChargeRate, unblockApiKey } from '../lib/auth.js';
 import { getModels, groupRank, isListedModel, snapshotModels } from '../lib/catalog.js';
+import { scrubGateText } from '../lib/confirm-gate.js';
 import { resetUpstreamKeys } from '../lib/upstream-keys.js';
 import catalogEntries from '../model-catalog.json' with { type: 'json' };
 import { renderPage } from '../web/views.mjs';
@@ -241,6 +242,108 @@ test('streaming responses are billed before [DONE] is forwarded', async (t) => {
   assert.equal(output.match(/data: \[DONE\]/g).length, 1);
   assert.equal(historyEntry.model, 'gpt-6-astra');
   assert.equal(historyEntry.tokens, 350);
+});
+
+// Mirrors the real balance script: a request that costs more than the remaining
+// balance takes what is left and reports failure, so a key can never keep answering
+// for free.
+function poorBalanceMock(t, initialBalance, { stream = false } = {}) {
+  const state = { balance: initialBalance, history: [], upstreamCalls: 0 };
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') {
+      const body = JSON.parse(init.body);
+      function answer(command) {
+        const verb = command[0].toLowerCase();
+        if (verb === 'eval') {
+          if (String(command[1]).includes('DECRBY')) {
+            const cost = Number(command[4]);
+            if (state.balance <= 0) return { result: -1 };
+            if (state.balance < cost) {
+              const drained = state.balance;
+              state.balance = 0;
+              return { result: -1 - drained };
+            }
+            state.balance -= cost;
+            return { result: state.balance };
+          }
+          if (command[3] === 'history:sk-Fixture') { state.history.unshift(JSON.parse(command[4])); return { result: 1 }; }
+          if (command[3] === 'confirm:requests:sk-Fixture') return { result: 1 };
+          throw Error(`Unexpected Redis key ${command[3]}`);
+        }
+        if (verb === 'lrange') return { result: [] };
+        if (verb === 'del') return { result: 1 };
+        if (verb !== 'get') throw Error(`Unexpected Redis command ${verb}`);
+        if (command[1] === 'config:charge-rate') return { result: null };
+        if (command[1] === 'catalog:models') return { result: JSON.stringify([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }]) };
+        if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
+        if (command[1] === 'balance:sk-Fixture') return { result: String(state.balance) };
+        if (command[1] === 'notice:sk-Fixture') return { result: null };
+        if (command[1] === 'confirm:requests:sk-Fixture') return { result: null };
+        throw Error(`Unexpected Redis key ${command[1]}`);
+      }
+      return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+    }
+    state.upstreamCalls += 1;
+    if (stream) {
+      const chunks = [
+        'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"completion_tokens":500,"total_tokens":1000}}\n\n',
+        'data: [DONE]\n\n',
+      ].map((chunk) => new TextEncoder().encode(chunk));
+      return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    return Response.json({
+      id: 'chatcmpl-poor', model: 'gpt-6-astra',
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 500, completion_tokens: 500, total_tokens: 1000 },
+    });
+  });
+  return state;
+}
+
+test('meta-commentary about the order note never reaches the buyer', () => {
+  const text = [
+    'Let me check: "add one short polite sentence asking the buyer..." Seems it applies to answers generally. I\'ll include it once.',
+    'Ответ по делу.',
+  ].join('\n');
+  assert.equal(scrubGateText(text), 'Ответ по делу.');
+});
+
+test('a stream on a nearly empty key drains the balance and is refused afterwards', async (t) => {
+  fallbackFixture(t);
+  const state = poorBalanceMock(t, 100, { stream: true });
+
+  const first = await streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-astra', stream: true, messages: [{ role: 'user', content: 'hi' }] });
+
+  assert.equal(first.res.statusCode, 200);
+  assert.match(first.output, /balance_exhausted/);
+  assert.ok(state.balance === 0, 'the remaining balance must be taken');
+  assert.equal(state.history.length, 1);
+  assert.equal(state.history[0].tokens, 100);
+
+  const second = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-astra', messages: [{ role: 'user', content: 'hi' }] });
+
+  assert.equal(second.statusCode, 402);
+  assert.equal(state.upstreamCalls, 1);
+  assert.equal(state.balance, 0);
+});
+
+test('a non-stream answer that costs more than the balance is refused and charges what is left', async (t) => {
+  fallbackFixture(t);
+  const state = poorBalanceMock(t, 100);
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-astra', messages: [{ role: 'user', content: 'hi' }] });
+
+  assert.equal(response.statusCode, 402);
+  assert.match(response.data.error.code, /balance_exhausted/);
+  assert.equal(state.balance, 0);
+  assert.equal(state.history[0].tokens, 100);
 });
 
 test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t) => {

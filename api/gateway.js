@@ -496,6 +496,27 @@ function textFromMessages(messages) {
   }).join(' ');
 }
 
+// Everything the client sends counts towards the prompt. The estimate is only a
+// fallback for responses without upstream usage, but it must include system text,
+// tool schemas and tool-call arguments: agent clients can carry tens of thousands of
+// tokens there, and a payload that is billed as a few words is a silent discount.
+function promptText(body) {
+  const parts = [];
+  if (typeof body?.instructions === 'string') parts.push(body.instructions);
+  if (typeof body?.system === 'string') parts.push(body.system);
+  else if (body?.system != null) parts.push(JSON.stringify(body.system));
+  if (typeof body?.input === 'string') parts.push(body.input);
+  else if (body?.input != null) parts.push(JSON.stringify(body.input));
+  parts.push(textFromMessages(body?.messages));
+  for (const message of body?.messages || []) {
+    if (message?.tool_calls) parts.push(JSON.stringify(message.tool_calls));
+    if (message?.function_call) parts.push(JSON.stringify(message.function_call));
+  }
+  if (body?.tools != null) parts.push(JSON.stringify(body.tools));
+  if (body?.functions != null) parts.push(JSON.stringify(body.functions));
+  return parts.join(' ');
+}
+
 // The reminder follows the buyer's own language: Cyrillic in the last message means
 // Russian, everything else stays English.
 function bodyLanguage(body) {
@@ -511,10 +532,10 @@ function bodyLanguage(body) {
 
 async function bill(apiKey, body, usage, multiplier, outputText = '', unbilledPromptTokens = 0) {
   const known = normalizeUsage(usage);
-  const estimated = estimateTokens(`${textFromMessages(body.messages)} ${outputText}`);
+  const estimated = estimateTokens(`${promptText(body)} ${outputText}`);
   const total = Math.max(1, (known?.total_tokens || estimated) - Math.max(0, unbilledPromptTokens));
   const result = await chargeUsage(apiKey, total, multiplier, body?.model);
-  return { ...result, usage: known || { input_tokens: estimateTokens(textFromMessages(body.messages)), output_tokens: estimateTokens(outputText), total_tokens: total }, realTokens: total };
+  return { ...result, usage: known || { input_tokens: estimateTokens(promptText(body)), output_tokens: estimateTokens(outputText), total_tokens: total }, realTokens: total };
 }
 
 function commonUpstreamHeaders(key) {
@@ -1018,6 +1039,18 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
 
   // Bill before signaling completion: a client that sees [DONE] must already be charged.
   const billed = await bill(apiKey, body, usage, multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + uncountedPrompt);
+  // The answer is already on the wire, so it cannot be recalled, but the balance is
+  // drained by chargeUsage and the client is told the quota is gone. The next request
+  // is refused before it reaches the upstream.
+  if (!isResponses && !billed.ok) {
+    res.write(`data: ${JSON.stringify({
+      error: {
+        message: 'The response exceeded the remaining FreezerAI balance.',
+        type: 'insufficient_quota',
+        code: 'balance_exhausted',
+      },
+    })}\n\n`);
+  }
   // Chat streams always terminate with [DONE] even when the upstream body just
   // closes. A Responses stream ends on its own `response.completed` event.
   if (!isResponses) res.write('data: [DONE]\n\n');
