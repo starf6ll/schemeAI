@@ -116,6 +116,21 @@ class PromptTests(unittest.TestCase):
         cleaned = ai.sanitize_answer(raw, make_config(), True)
         self.assertIn("https://freezerai.vercel.app/models", cleaned)
 
+    def test_english_prompt_forces_english_and_operator_command(self):
+        config = make_config()
+        prompt = ai.build_system_prompt(config["profiles"][0], LOTS[0], config, LOTS, language_ru=False)
+        self.assertIn("RESPONSE LANGUAGE", prompt)
+        self.assertIn("MUST be written in English", prompt)
+        self.assertIn("!operator", prompt)
+        self.assertNotIn("ЯЗЫК ОТВЕТА", prompt)
+
+    def test_russian_prompt_forces_russian(self):
+        config = make_config()
+        prompt = ai.build_system_prompt(config["profiles"][0], LOTS[0], config, LOTS, language_ru=True)
+        self.assertIn("ЯЗЫК ОТВЕТА", prompt)
+        self.assertIn("!оператор", prompt)
+        self.assertNotIn("RESPONSE LANGUAGE", prompt)
+
 
 class SafetyTests(unittest.TestCase):
     def setUp(self):
