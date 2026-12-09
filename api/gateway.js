@@ -1293,9 +1293,9 @@ async function handler(req, res) {
       report.post = { error: error.name, message: error.message, code: error?.cause?.code, cause: String(error?.cause || '') };
     }
     try {
-      const response = await fetchUpstream('/v1/chat/completions', { model: fallbackModel(), messages: [{ role: 'user', content: 'Say hi' }], max_tokens: 32 });
+      const response = await fetchUpstream('/v1/chat/completions', { model: fallbackModel(), messages: [{ role: 'user', content: 'Say hi' }], max_tokens: 4096 });
       const text = await response.text();
-      report.gatewayChat = { status: response.status, keyed: Boolean(response._freezeraiKey), length: text.length, preview: text.slice(0, 240) };
+      report.gatewayChat = { status: response.status, keyed: Boolean(response._freezeraiKey), length: text.length, body: text.slice(0, 1500) };
     } catch (error) {
       report.gatewayChat = { error: error.name, message: error.message, code: error?.cause?.code, cause: String(error?.cause || '') };
     }
