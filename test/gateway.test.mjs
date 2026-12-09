@@ -1845,8 +1845,40 @@ test('the stream path also rotates a key that answers with an error status', asy
   assert.equal(res.statusCode, 200);
   assert.deepEqual(seen, ['Bearer sk-first', 'Bearer sk-second']);
   assert.match(output, /"finish_reason":"stop"/);
+});
 
-test('a body the runtime cannot parse is reported as 400, never as a gateway failure', async () => {
+test('a responses stream of typed response events is proxied instead of failing as empty', async (t) => {
+  fallbackFixture(t);
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 1 }], {});
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const events = [
+      'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress","model":"gpt-6.2-sol"}}\n\n',
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Hello"}\n\n',
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":" there"}\n\n',
+      'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","model":"gpt-6.2-sol","usage":{"input_tokens":8,"output_tokens":2,"total_tokens":10}}}\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(events), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/responses', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', stream: true, input: 'Say hello.' });
+
+  assert.equal(res.statusCode, 200);
+  assert.match(output, /"type":"response.output_text.delta"/);
+  assert.match(output, /"type":"response.completed"/);
+  assert.doesNotMatch(output, /\[DONE\]/);
+  assert.doesNotMatch(output, /chat\.completion\.chunk/);
+});
+
+test('a body the runtime cannot parse is reported as 400, never as a gateway failure', async (t) => {
+  fallbackFixture(t);
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 1 }], {});
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    throw Error('upstream must not be called for an unparsable body');
+  });
   const res = {
     statusCode: 0, headers: {},
     setHeader(name, value) { this.headers[name] = value; },
@@ -1867,5 +1899,4 @@ test('a body the runtime cannot parse is reported as 400, never as a gateway fai
 
   assert.equal(res.statusCode, 400);
   assert.equal(res.data.error.message, 'The request body must be valid JSON.');
-});
 });

@@ -681,11 +681,15 @@ async function probeStream(upstream) {
       if (!raw || raw === '[DONE]') continue;
       let event = null;
       try { event = JSON.parse(raw); } catch { continue; }
-      if (event?.error) { errorEvent = event; break; }
-      const usage = normalizeUsage(event?.usage);
+      if (event?.error || event?.type === 'response.failed' || event?.type === 'error') { errorEvent = event; break; }
+      // Usage arrives in a chat `usage` object or in a Responses `response.usage`.
+      const usage = usageFromEvent(event);
       if (usage) completionTokens = Math.max(completionTokens, usage.output_tokens || 0);
       if (event?.usage?.completion_tokens_details?.reasoning_tokens) {
         completionTokens = Math.max(completionTokens, Number(event.usage.completion_tokens_details.reasoning_tokens) || 0);
+      }
+      if (event?.response?.usage?.output_tokens_details?.reasoning_tokens) {
+        completionTokens = Math.max(completionTokens, Number(event.response.usage.output_tokens_details.reasoning_tokens) || 0);
       }
       const choice = event?.choices?.[0] || {};
       const delta = choice.delta || {};
@@ -695,6 +699,16 @@ async function probeStream(upstream) {
         || (typeof delta.reasoning_content === 'string' && delta.reasoning_content)
         || (typeof delta.reasoning === 'string' && delta.reasoning)
         || (Array.isArray(delta.tool_calls) && delta.tool_calls.length)) {
+        hasContent = true;
+        break;
+      }
+      // The Responses API streams text, reasoning and tool arguments as typed
+      // `response.*.delta` events, never as chat chunks. Missing those made every
+      // `/v1/responses` stream look empty and fall through to a 502.
+      if ((event?.type === 'response.output_text.delta' && typeof event.delta === 'string' && event.delta)
+        || (event?.type === 'response.reasoning_text.delta' && typeof event.delta === 'string' && event.delta)
+        || (event?.type === 'response.reasoning_summary_text.delta' && typeof event.delta === 'string' && event.delta)
+        || (event?.type === 'response.function_call_arguments.delta' && typeof event.delta === 'string' && event.delta)) {
         hasContent = true;
         break;
       }
@@ -731,6 +745,9 @@ function replayStream(reader, first) {
 
 async function streamStandard(res, path, body, apiKey, multiplier, gate = null) {
   const hidden = isRoutedModel(body.model);
+  // A Responses stream has its own event grammar and terminator; it must be
+  // proxied verbatim instead of being rewritten as chat-completions chunks.
+  const isResponses = String(path).endsWith('/responses');
   const uncountedPrompt = gate?.prompt ? estimateTokens(gate.prompt) : 0;
   let upstream = await fetchUpstream(path, body, gate);
   let fallback = null;
@@ -789,7 +806,8 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
         const delta = choice.delta || {};
         const visible = typeof delta.content === 'string' ? delta.content : '';
         if (visible) outputText += visible;
-        if (choice.finish_reason) sawFinish = true;
+        if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') outputText += event.delta;
+        if (choice.finish_reason || event.type === 'response.completed') sawFinish = true;
         if (event.choices?.length) lastChunk = event;
         // An upstream error can arrive inside a 200 stream. Replace its text so
         // nothing from the provider reaches the client.
@@ -828,7 +846,10 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
   // finish_reason. The upstream sometimes closes the stream right after content,
   // so a terminal chunk is always written. The confirmation link is appended there
   // when the model itself forgot it.
-  if (!sawFinish) {
+  if (isResponses) {
+    // A Responses stream is terminated by its own `response.completed` event; the
+    // chat-completions filler below would be an unknown event to that client.
+  } else if (!sawFinish) {
     const id = lastChunk?.id || `chatcmpl_${Date.now()}`;
     const created = Number(lastChunk?.created) || Math.floor(Date.now() / 1000);
     const missingLink = gate?.active && outputText.trim() && !outputText.includes(gate.orderUrl);
@@ -861,8 +882,9 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
 
   // Bill before signaling completion: a client that sees [DONE] must already be charged.
   const billed = await bill(apiKey, body, usage, multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + uncountedPrompt);
-  // Always terminate with [DONE]: some upstreams close the body without it.
-  res.write('data: [DONE]\n\n');
+  // Chat streams always terminate with [DONE] even when the upstream body just
+  // closes. A Responses stream ends on its own `response.completed` event.
+  if (!isResponses) res.write('data: [DONE]\n\n');
   res.end();
   return billed;
 }
