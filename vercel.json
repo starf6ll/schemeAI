@@ -1,29 +1,4 @@
-{
-  "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": null,
-  "buildCommand": "npm run build",
-  "outputDirectory": "dist",
-  "cleanUrls": true,
-  "trailingSlash": false,
-  "functions": {
-    "api/gateway.js": {
-      "maxDuration": 300
-    }
-  },
-  "headers": [
-    {
-      "source": "/(.*)",
-      "headers": [
-        { "key": "X-Content-Type-Options", "value": "nosniff" },
-        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
-        { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" }
-      ]
-    }
-  ],
-  "redirects": [
-    { "source": "/guide", "destination": "/docs", "permanent": true },
-    { "source": "/account", "destination": "/dashboard", "permanent": true }
-  ],
+﻿{
   "rewrites": [
     { "source": "/v1/:endpoint*", "destination": "/api/gateway?route=/v1/:endpoint*" },
     { "source": "/site-data/models", "destination": "/api/gateway?route=/site-data/models" },
@@ -36,6 +11,7 @@
     { "source": "/api/admin/unblock", "destination": "/api/gateway?route=/admin/unblock" },
     { "source": "/api/admin/notices", "destination": "/api/gateway?route=/admin/notices" },
     { "source": "/api/admin/notices/remove", "destination": "/api/gateway?route=/admin/notices/remove" },
+    { "source": "/api/admin/upstream", "destination": "/api/gateway?route=/admin/upstream" },
     { "source": "/api/telegram/webhook", "destination": "/api/gateway?route=/telegram/webhook" }
   ]
 }
