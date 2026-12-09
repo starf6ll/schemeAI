@@ -49,6 +49,7 @@ let catalogSynced = false;
 let requestedCatalog = false;
 let query = '';
 let account;
+let apiStatus = null;
 let authRequest;
 let feedbackTimer;
 const copyTimers = new WeakMap();
@@ -113,6 +114,10 @@ function render() {
   const keyDraft = main.querySelector('#access-key')?.value;
   const openFaq = main.querySelector('.faq-trigger[aria-expanded="true"]')?.getAttribute('aria-controls');
   main.innerHTML = pages[page](titles, context());
+  if (page === 'dashboard' && apiStatus !== null) {
+    const banner = main.querySelector('[data-api-alert]');
+    if (banner) banner.hidden = !apiStatus;
+  }
   if (keyDraft) main.querySelector('#access-key').value = keyDraft;
   if (openFaq) setFaq(main.querySelector(`[aria-controls="${openFaq}"]`), true);
   updateModels();
@@ -142,6 +147,20 @@ async function loadCatalog() {
     const accountModels = root.querySelector('[data-account-models]');
     if (accountModels) accountModels.innerHTML = catalogRows(w(), models.slice(0, 4));
   } catch { /* The saved snapshot is already available. */ }
+}
+
+async function checkApiStatus() {
+  try {
+    const response = await fetch('/site-data/status', { cache: 'no-store', signal: AbortSignal.timeout(9000) });
+    if (!response.ok) { apiStatus = null; return; }
+    const status = await response.json();
+    apiStatus = status.ok === false;
+    const banner = root.querySelector('[data-api-alert]');
+    if (banner) banner.hidden = !apiStatus;
+  } catch {
+    // A failed check says nothing about the upstream; keep the banner hidden.
+    apiStatus = null;
+  }
 }
 
 async function verifyKey(candidate, { isRefresh = false } = {}) {
@@ -323,6 +342,7 @@ async function start() {
   if (page === 'docs' && key) render();
   if (page === 'models') { updateModels(); loadCatalog(); }
   if (page === 'dashboard' && key) verifyKey(key);
+  if (page === 'dashboard') checkApiStatus();
   if (page === 'docs') {
     updateDocLocation();
     addEventListener('hashchange', () => { selectedDocs = location.hash; updateDocLocation(); });

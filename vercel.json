@@ -27,6 +27,7 @@
   "rewrites": [
     { "source": "/v1/:endpoint*", "destination": "/api/gateway?route=/v1/:endpoint*" },
     { "source": "/site-data/models", "destination": "/api/gateway?route=/site-data/models" },
+    { "source": "/site-data/status", "destination": "/api/gateway?route=/site-data/status" },
     { "source": "/health", "destination": "/api/gateway?route=/health" },
     { "source": "/api/admin/credit", "destination": "/api/gateway?route=/admin/credit" },
     { "source": "/api/admin/keys", "destination": "/api/gateway?route=/admin/keys" },
@@ -37,6 +38,9 @@
     { "source": "/api/admin/notices", "destination": "/api/gateway?route=/admin/notices" },
     { "source": "/api/admin/notices/remove", "destination": "/api/gateway?route=/admin/notices/remove" },
     { "source": "/api/admin/upstream", "destination": "/api/gateway?route=/admin/upstream" },
+    { "source": "/api/admin/stats", "destination": "/api/gateway?route=/admin/stats" },
+    { "source": "/api/admin/health", "destination": "/api/gateway?route=/admin/health" },
+    { "source": "/api/admin/key-meta", "destination": "/api/gateway?route=/admin/key-meta" },
     { "source": "/api/telegram/webhook", "destination": "/api/gateway?route=/telegram/webhook" }
   ]
 }

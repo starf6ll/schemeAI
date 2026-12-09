@@ -293,7 +293,7 @@ class BonusTests(unittest.TestCase):
         plugin._credit_key = self.old_credit
 
     def install_credit(self):
-        def credit(api_key, tokens, order_id):
+        def credit(api_key, tokens, order_id, buyer=""):
             self.credits.append((api_key, tokens, order_id))
             return 200, {"ok": True, "balance": 1_000_000 + tokens}
 

@@ -104,7 +104,7 @@ export function accountView(w, context, account, key) {
 
 export const pages = {
   home, models: catalog, docs,
-  dashboard: (w) => `${heading(w.dashboard, w.dashboardText)}<div data-session>${loginForm(w)}</div>`,
+  dashboard: (w) => `<div class="api-alert" data-api-alert role="alert" hidden><span class="api-alert-icon" aria-hidden="true">⚠️</span><div><strong>${w.apiAlertTitle}</strong><p>${w.apiAlertBody}</p></div></div>${heading(w.dashboard, w.dashboardText)}<div data-session>${loginForm(w)}</div>`,
   privacy: (w) => heading(w.privacy, w.privacyText),
   '404': (w) => `${heading(w.notFound, w.notFoundText)}<a class="button primary" data-ripple href="/">${w.backHome}</a>`,
 };

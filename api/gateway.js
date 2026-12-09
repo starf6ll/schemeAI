@@ -5,6 +5,8 @@ import { MAX_KEY_MILLIONS, MIN_KEY_MILLIONS, blockApiKey, chargeUsage, createApi
 import { applyGate, confirmationSuffix, ensureConfirmation, GateScrubber, orderGate, scrubGateText } from '../lib/confirm-gate.js';
 import { acknowledgeNotice, getNotices, normalizeOrderId, removeNoticesByOrder, setNotice } from '../lib/notices.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
+import { getStats, lastUserText, recordRequest, saveKeyMeta } from '../lib/stats.js';
+import { checkUpstream, publicHealth } from '../lib/upstream-health.js';
 import {
   clearUpstreamOverride,
   hasUpstreamKey,
@@ -41,6 +43,10 @@ function pathnameFrom(req) {
   if (path === '/api/admin/notices') return '/admin/notices';
   if (path === '/api/admin/notices/remove') return '/admin/notices/remove';
   if (path === '/api/admin/upstream') return '/admin/upstream';
+  if (path === '/api/admin/stats') return '/admin/stats';
+  if (path === '/api/admin/health') return '/admin/health';
+  if (path === '/api/admin/key-meta') return '/admin/key-meta';
+  if (path === '/api/site-data/status') return '/site-data/status';
   return path;
 }
 
@@ -549,12 +555,30 @@ function bodyLanguage(body) {
   return /[а-яё]/i.test(text) ? 'ru' : 'en';
 }
 
-async function bill(apiKey, body, usage, multiplier, outputText = '', unbilledPromptTokens = 0) {
+async function bill(apiKey, body, usage, multiplier, outputText = '', unbilledPromptTokens = 0, endpoint = '') {
   const known = normalizeUsage(usage);
   const estimated = estimateTokens(`${promptText(body)} ${outputText}`);
   const total = Math.max(1, (known?.total_tokens || estimated) - Math.max(0, unbilledPromptTokens));
   const result = await chargeUsage(apiKey, total, multiplier, body?.model);
-  return { ...result, usage: known || { input_tokens: estimateTokens(promptText(body)), output_tokens: estimateTokens(outputText), total_tokens: total }, realTokens: total };
+  const finalUsage = known || { input_tokens: estimateTokens(promptText(body)), output_tokens: estimateTokens(outputText), total_tokens: total };
+  // Statistics are best effort: a logging failure must never turn a paid answer
+  // into an error, so recordRequest swallows Redis problems on its own.
+  try {
+    await recordRequest({
+      apiKey,
+      model: body?.model || 'unknown',
+      endpoint: endpoint || 'other',
+      promptTokens: finalUsage.input_tokens,
+      outputTokens: finalUsage.output_tokens,
+      realTokens: total,
+      chargedTokens: result?.chargedTokens || 0,
+      status: result?.ok === false ? 'balance' : 'ok',
+      userText: lastUserText(body),
+    });
+  } catch {
+    // Logging is optional.
+  }
+  return { ...result, usage: finalUsage, realTokens: total };
 }
 
 function commonUpstreamHeaders(key) {
@@ -821,7 +845,7 @@ async function proxyStandard(req, res, path, body, apiKey, gate = null) {
     choice.message.content = ensureConfirmation(choice.message.content, gate);
   }
   if (fallback || isRoutedModel(body.model) || gate?.prompt) payload.model = body.model || payload.model;
-  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.choices || payload.output || ''), (fallback?.unbilledPromptTokens || 0) + uncountedPrompt);
+  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.choices || payload.output || ''), (fallback?.unbilledPromptTokens || 0) + uncountedPrompt, path);
   if (!billed.ok) return sendJson(res, 402, { error: { message: 'The response exceeded the remaining FreezerAI balance.', type: 'insufficient_quota', code: 'balance_exhausted' } });
   return sendJson(res, 200, payload, { 'x-freezerai-charged-tokens': String(billed.chargedTokens), 'x-freezerai-remaining-tokens': String(billed.remaining), ...fallbackHeaders(fallback) });
 }
@@ -1079,7 +1103,7 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
   }
 
   // Bill before signaling completion: a client that sees [DONE] must already be charged.
-  const billed = await bill(apiKey, body, usage, multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + uncountedPrompt);
+  const billed = await bill(apiKey, body, usage, multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + uncountedPrompt, path);
   // The answer is already on the wire, so it cannot be recalled, but the balance is
   // drained by chargeUsage and the client is told the quota is gone. The next request
   // is refused before it reaches the upstream.
@@ -1114,7 +1138,7 @@ function anthropicError(res, status, payload) {
 
 async function finishAnthropic(res, body, payload, apiKey, model, fallback, gate = null) {
   const uncountedPrompt = gate?.prompt ? estimateTokens(gate.prompt) : 0;
-  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.content || ''), (fallback?.unbilledPromptTokens || 0) + uncountedPrompt);
+  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.content || ''), (fallback?.unbilledPromptTokens || 0) + uncountedPrompt, '/v1/messages');
   if (!billed.ok) {
     return sendJson(res, 402, {
       type: 'error',
@@ -1266,7 +1290,7 @@ async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, m
       outputText += `\n\n${suffix}`;
       closeText();
     }
-    billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + (gate?.prompt ? estimateTokens(gate.prompt) : 0));
+    billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + (gate?.prompt ? estimateTokens(gate.prompt) : 0), '/v1/messages');
     if (!billed.ok) {
       write('error', {
         type: 'error',
@@ -1305,7 +1329,7 @@ async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, m
         // own text instead of the provider's.
         finished = true;
         closeText();
-        billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + (gate?.prompt ? estimateTokens(gate.prompt) : 0));
+        billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + (gate?.prompt ? estimateTokens(gate.prompt) : 0), '/v1/messages');
         write('error', { type: 'error', error: { type: 'overloaded_error', message: ERROR_TEXT.unavailable } });
         res.end();
         return billed;
@@ -1388,7 +1412,7 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
     // so the provider's message never reaches the client. Usage produced so far is
     // still billed.
     if (eventType === 'error' || data?.error) {
-      if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, gateTokens);
+      if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, gateTokens, '/v1/messages');
       res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: ERROR_TEXT.unavailable } })}\n\n`);
       return false;
     }
@@ -1406,7 +1430,7 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
       linkSent = true;
     }
     if (eventType === 'message_stop' && !billed) {
-      billed = await bill(apiKey, body, usage, model.multiplier, outputText, gateTokens);
+      billed = await bill(apiKey, body, usage, model.multiplier, outputText, gateTokens, '/v1/messages');
       if (!billed.ok) {
         res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'The response exceeded the remaining FreezerAI balance.' } })}\n\n`);
         return false;
@@ -1441,7 +1465,7 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
   }
   buffer += decoder.decode();
   if (buffer.trim()) await handleEvent(buffer);
-  if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, gateTokens);
+  if (!billed) billed = await bill(apiKey, body, usage, model.multiplier, outputText, gateTokens, '/v1/messages');
   // A client that tracks the stream needs a terminator even when the upstream
   // closes the connection early.
   if (!sawStop && billed.ok) {
@@ -1592,6 +1616,66 @@ async function handler(req, res) {
     }
   }
 
+  if (path === '/admin/stats') {
+    if (req.method !== 'GET') return sendJson(res, 405, { error: { message: 'Use GET.' } }, { allow: 'GET' });
+    if (!adminRequestAllowed(req)) return adminForbidden(res, 'Admin statistics are forbidden.');
+    try {
+      const stats = await getStats();
+      if (!stats) return sendJson(res, 503, { error: { message: 'Statistics need Redis to be configured.', type: 'configuration_error' } });
+      return sendJson(res, 200, { ok: true, ...stats });
+    } catch (error) {
+      return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
+    }
+  }
+
+  if (path === '/admin/health') {
+    if (req.method !== 'GET') return sendJson(res, 405, { error: { message: 'Use GET.' } }, { allow: 'GET' });
+    if (!adminRequestAllowed(req)) return adminForbidden(res, 'Admin health checks are forbidden.');
+    try {
+      const url = new URL(req.url || '/', `https://${req.headers.host || 'localhost'}`);
+      const health = await checkUpstream({ force: url.searchParams.get('force') === '1' });
+      if (!health) return sendJson(res, 503, { error: { message: 'The health probe needs Redis to be configured.', type: 'configuration_error' } });
+      return sendJson(res, 200, { ok: true, health });
+    } catch (error) {
+      return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
+    }
+  }
+
+  if (path === '/admin/key-meta') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST.' } }, { allow: 'POST' });
+    if (!adminRequestAllowed(req)) return adminForbidden(res, 'Admin key metadata is forbidden.');
+    try {
+      const body = await readJsonBody(req);
+      const keys = keyList(body.apiKey ?? body.key ?? body.keys ?? body.apiKeys ?? body.text ?? '');
+      const orderId = orderFromBody(body);
+      const buyer = String(body.buyer ?? body.buyerUsername ?? body.nickname ?? '').trim();
+      if (!keys.length) return sendJson(res, 400, { error: { message: 'At least one sk-... key is required.', type: 'invalid_request_error' } });
+      if (!orderId && !buyer) return sendJson(res, 400, { error: { message: 'An orderId or buyer is required.', type: 'invalid_request_error' } });
+      const updated = [];
+      for (const apiKey of keys) {
+        const meta = await saveKeyMeta(apiKey, { orderId, buyer, source: body.source === 'plugin' ? 'plugin' : 'admin' });
+        if (meta) updated.push(apiKey);
+      }
+      return sendJson(res, 200, { ok: true, orderId, buyer, updated: updated.length, keys: updated });
+    } catch (error) {
+      return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
+    }
+  }
+
+  if (path === '/site-data/status' && req.method === 'GET') {
+    // The dashboard is the only caller. It asks lazily so a Hobby-plan deployment
+    // does not need a cron, and the probe itself is throttled in Redis.
+    let health = null;
+    try { health = await checkUpstream(); } catch { health = null; }
+    const status = publicHealth(health);
+    return sendJson(res, 200, {
+      ok: status.ok === null ? null : status.ok,
+      checkedAt: status.checkedAt,
+      stale: status.stale,
+      service: 'freezerai',
+    });
+  }
+
   if (path === '/admin/credit') {
     if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST.' } }, { allow: 'POST' });
     const authorization = String(req.headers.authorization || '');
@@ -1608,6 +1692,9 @@ async function handler(req, res) {
       }
       const account = await creditApiKeyTokens(apiKey, tokens);
       if (!account) return sendJson(res, 404, { error: { message: 'Key not found.', type: 'not_found_error' } });
+      const orderId = orderFromBody(body);
+      const buyer = String(body.buyer ?? body.buyerUsername ?? body.nickname ?? '').trim();
+      if (orderId || buyer) await saveKeyMeta(apiKey, { orderId, buyer, source: body.source === 'plugin' ? 'plugin' : 'admin' });
       return sendJson(res, 200, {
         ok: true,
         apiKey,
@@ -1698,6 +1785,7 @@ async function handler(req, res) {
       if (!keys.length) return sendJson(res, 400, { error: { message: 'At least one key is required.', type: 'invalid_request_error' } });
       if (!orderId) return sendJson(res, 400, { error: { message: 'A FunPay order ID or URL is required.', type: 'invalid_request_error' } });
       const checks = await Promise.all(keys.map(async (apiKey) => ({ apiKey, account: await getAccount(apiKey) })));
+      const buyer = String(body.buyer ?? body.buyerUsername ?? body.nickname ?? '').trim();
       const attached = [];
       const missing = [];
       for (const { apiKey, account } of checks) {
@@ -1709,11 +1797,14 @@ async function handler(req, res) {
           orderId,
           createdBy: body.source === 'plugin' ? 'plugin' : 'admin',
         });
+        if (buyer) await saveKeyMeta(apiKey, { orderId, buyer, source: body.source === 'plugin' ? 'plugin' : 'admin' });
+        else await saveKeyMeta(apiKey, { orderId, source: body.source === 'plugin' ? 'plugin' : 'admin' });
         attached.push(apiKey);
       }
       return sendJson(res, 200, {
         ok: true,
         orderId,
+        buyer: buyer || null,
         orderUrl: `https://funpay.com/orders/${encodeURIComponent(orderId)}/`,
         attached: attached.length,
         missing: missing.length,

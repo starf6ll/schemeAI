@@ -336,16 +336,21 @@ def _fetch_balance(api_key: str) -> int | None:
     return None
 
 
-def _credit_key(api_key: str, tokens: int, order_id: str) -> tuple[int, dict[str, Any]]:
+def _credit_key(api_key: str, tokens: int, order_id: str,
+                buyer: str = "") -> tuple[int, dict[str, Any]]:
+    payload: dict[str, Any] = {
+        "apiKey": api_key,
+        "tokens": int(tokens),
+        "reason": "FunPay 5-star review bonus",
+        "orderId": order_id,
+        "source": "plugin",
+    }
+    if buyer:
+        payload["buyer"] = buyer
     return _request_json(
         "POST",
         f"{_config['apiBase']}/api/admin/credit",
-        {
-            "apiKey": api_key,
-            "tokens": int(tokens),
-            "reason": "FunPay 5-star review bonus",
-            "orderId": order_id,
-        },
+        payload,
         headers={"x-admin-secret": str(_config["adminSecret"])},
     )
 
@@ -372,6 +377,7 @@ def _attach_notice(order: Any, keys: list[str], *, retries: int = 3) -> bool:
         "keys": list(keys),
         "orderId": order_id,
         "orderUrl": f"https://funpay.com/orders/{order_id}/",
+        "buyer": str(getattr(order, "buyer_username", "") or ""),
         "source": "plugin",
     }
     for attempt in range(1, max(1, retries) + 1):
@@ -531,6 +537,7 @@ def _backfill_notices(c: Cardinal) -> None:
 
 def start_backfill(c: Cardinal, *args: Any) -> None:
     threading.Thread(target=_backfill_notices, args=(c,), daemon=True).start()
+    threading.Thread(target=_backfill_meta, args=(c,), daemon=True).start()
 
 
 def order_status_handler(c: Cardinal, e: Any, *args: Any) -> None:
@@ -939,7 +946,9 @@ def _credit_record(c: Cardinal, record: dict[str, Any], order_id: str, review: A
             )
             continue
         try:
-            status, body = _credit_key(entry["apiKey"], bonus, order_id)
+            status, body = _credit_key(
+                entry["apiKey"], bonus, order_id, str(record.get("buyer") or ""),
+            )
         except Exception as error:
             status, body = 0, {"error": str(error)}
         if status == 200 and body.get("ok") is True:
@@ -1060,6 +1069,192 @@ def _is_authorized(tg: Any, message: Any) -> bool:
     return user_id in authorized
 
 
+def _num(value: Any) -> str:
+    try:
+        return f"{int(value or 0):,}".replace(",", " ")
+    except (TypeError, ValueError):
+        return "0"
+
+
+def _percent(part: Any, total: Any, digits: int = 0) -> str:
+    try:
+        base = float(total or 0)
+        value = float(part or 0) / base * 100 if base > 0 else 0.0
+        return f"{value:.{digits}f}%".replace(".", ",")
+    except (TypeError, ValueError):
+        return "0%"
+
+
+def _bar(part: Any, total: Any, width: int = 12) -> str:
+    try:
+        base = float(total or 0)
+        ratio = max(0.0, min(1.0, float(part or 0) / base)) if base > 0 else 0.0
+    except (TypeError, ValueError):
+        ratio = 0.0
+    filled = round(ratio * width)
+    return "█" * filled + "░" * max(0, width - filled)
+
+
+def _clock_ms(value: Any) -> str:
+    try:
+        moment = float(value or 0) / 1000 + 3 * 3600
+        return time.strftime("%d.%m %H:%M", time.gmtime(moment))
+    except (TypeError, ValueError, OSError):
+        return "—"
+
+
+def _stats_text(body: dict[str, Any]) -> str:
+    total = body.get("total") or {}
+    today = body.get("today") or {}
+    requests = int(total.get("requests") or 0)
+    charged = int(total.get("charged") or 0)
+    lines = [
+        "📊 FreezerAI · статистика",
+        f"Срез: {_clock_ms(body.get('generatedAt'))} (МСК)",
+        "",
+        f"💰 Наши токены: {_num(charged)}",
+        f"Реальные: {_num(total.get('real'))} · запросов: {_num(requests)} · средний чек: {_num(total.get('avgCharged'))}",
+        f"Вход/выход: {_num(total.get('prompt'))} / {_num(total.get('completion'))}",
+        f"Ошибки: {_num(total.get('errors'))} ({_percent(total.get('errors'), requests)}) · активных ключей: {_num(body.get('keyCount'))}",
+        f"Сегодня: {_num(today.get('charged'))} токенов · {_num(today.get('requests'))} запросов",
+        f"{_bar(today.get('charged'), charged or today.get('charged'), 18)} {_percent(today.get('charged'), charged)}",
+        "",
+        "📈 Расход по дням",
+    ]
+    for row in [day for day in (body.get("days") or []) if int(day.get("requests") or 0) > 0][-10:]:
+        day = str(row.get("day") or "")
+        short = f"{day[8:10]}.{day[5:7]}" if len(day) >= 10 else day
+        lines.append(f"{short}  {_num(row.get('charged'))} токенов · {_num(row.get('requests'))} запросов")
+    lines.extend(["", "🤖 Модели"])
+    for model in (body.get("models") or [])[:8]:
+        model_id = str(model.get("id") or "unknown")
+        lines.append(
+            f"{_bar(model.get('requests'), requests or 1, 8)} {model_id} — "
+            f"{_num(model.get('requests'))} ({_percent(model.get('requests'), requests)}) · "
+            f"{_num(model.get('charged'))} токенов"
+        )
+    keys = body.get("keys") or []
+    if keys:
+        lines.extend(["", "🔑 Топ ключей"])
+        for key in keys[:6]:
+            lines.append(f"{key.get('name')} — {_num(key.get('value'))} токенов")
+    lines.extend(["", "📨 Последние запросы"])
+    recent = body.get("recent") or []
+    for index, entry in enumerate(recent[:10], 1):
+        lines.append(
+            f"{index}. {_clock_ms(entry.get('at'))} · {entry.get('model')} · {entry.get('key')} · "
+            f"{_num(entry.get('charged'))} ток. · заказ {entry.get('orderId') or '—'} · "
+            f"{entry.get('buyer') or '—'}"
+        )
+        if entry.get("text"):
+            lines.append(f"   «{entry['text']}»")
+    if not recent:
+        lines.append("Журнал пока пуст.")
+    return "\n".join(lines)
+
+
+def _health_text(health: dict[str, Any]) -> str:
+    if not health:
+        return "🩺 API-доступ\nСостояние: ❔ нет данных."
+    ok = health.get("ok") is True
+    status = "✅ работает" if ok else "🔴 недоступен"
+    lines = [
+        "🩺 API-доступ",
+        f"Состояние: {status}",
+        f"Проверено: {_clock_ms(health.get('checkedAt'))} (МСК)",
+        f"Задержка: {_num(health.get('latency'))} мс · HTTP {health.get('status') or '—'}",
+        f"Модель пробы: {health.get('model') or 'deepseek-v4.1-flash'}",
+    ]
+    if health.get("error"):
+        lines.append(f"Ошибка: {health['error']}")
+    return "\n".join(lines)
+
+
+def _reply_chunks(c: Cardinal, chat_id: Any, text: str, limit: int = 3800) -> None:
+    """Cardinal's Telegram library sends plain text with a 4096-char ceiling."""
+    parts = [text[offset:offset + limit] for offset in range(0, len(text), limit)] or [""]
+    for index, part in enumerate(parts):
+        if index:
+            time.sleep(5)
+        _reply(c, chat_id, part)
+
+
+def _stats_command(c: Cardinal, tg: Any, message: Any) -> None:
+    if not _is_authorized(tg, message):
+        logger.warning("%s Команда /stats отклонена: пользователь не авторизован.", LOGGER_PREFIX)
+        return
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    secret = str(_config.get("adminSecret") or "")
+    if not secret:
+        _reply(c, chat_id, "adminSecret не настроен — статистика недоступна.")
+        return
+    try:
+        status, body = _request_json(
+            "GET", f"{_config['apiBase']}/api/admin/stats",
+            headers={"x-admin-secret": secret},
+        )
+    except Exception as error:
+        logger.warning("%s Не удалось получить статистику: %s", LOGGER_PREFIX, error)
+        status, body = 0, {}
+    if status != 200:
+        _reply(c, chat_id, f"Статистика недоступна (HTTP {status or '—'}). Проверь adminSecret и Redis.")
+        return
+    _reply_chunks(c, chat_id, _stats_text(body))
+
+
+def _status_command(c: Cardinal, tg: Any, message: Any) -> None:
+    if not _is_authorized(tg, message):
+        logger.warning("%s Команда /status отклонена: пользователь не авторизован.", LOGGER_PREFIX)
+        return
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    secret = str(_config.get("adminSecret") or "")
+    if not secret:
+        _reply(c, chat_id, "adminSecret не настроен — проверка недоступна.")
+        return
+    try:
+        status, body = _request_json(
+            "GET", f"{_config['apiBase']}/api/admin/health?force=1",
+            headers={"x-admin-secret": secret},
+        )
+    except Exception as error:
+        logger.warning("%s Не удалось проверить API: %s", LOGGER_PREFIX, error)
+        status, body = 0, {}
+    if status != 200:
+        _reply(c, chat_id, f"Проверка недоступна (HTTP {status or '—'}).")
+        return
+    _reply_chunks(c, chat_id, _health_text(body.get("health") or {}))
+
+
+def _backfill_meta(c: Cardinal) -> None:
+    """Push order ID and buyer nickname for keys captured before this feature."""
+    with _lock:
+        if _data.get("metaBackfilled"):
+            return
+        orders = [(order_id, dict(record)) for order_id, record in _data["orders"].items()]
+    secret = str(_config.get("adminSecret") or "")
+    if not secret:
+        return
+    updated = 0
+    for order_id, record in orders:
+        keys = [entry.get("apiKey") for entry in record.get("keys") or [] if entry.get("apiKey")]
+        if not keys:
+            continue
+        try:
+            status, _ = _request_json(
+                "POST", f"{_config['apiBase']}/api/admin/key-meta",
+                {"keys": keys, "orderId": order_id, "buyer": record.get("buyer") or "", "source": "plugin"},
+                headers={"x-admin-secret": secret},
+            )
+            if status == 200:
+                updated += len(keys)
+        except Exception:
+            logger.debug("%s Не удалось записать метаданные заказа #%s.", LOGGER_PREFIX, order_id, exc_info=True)
+    with _lock:
+        _data["metaBackfilled"] = True
+        _save_data()
+    logger.info("%s Метаданные заказов отправлены: %s ключ(ей).", LOGGER_PREFIX, updated)
+
+
 _ORDER_URL_RE = re.compile(r"orders/([A-Za-z0-9]{1,40})", re.IGNORECASE)
 
 
@@ -1137,6 +1332,8 @@ def _register_telegram(c: Cardinal) -> None:
             ("bonus", "Начислить бонус за отзыв по номеру заказа", True),
             ("notice", "Напоминание подтвердить заказ FunPay", True),
             ("notice_off", "Снять напоминание по номеру заказа", True),
+            ("stats", "Статистика токенов, моделей и последних запросов", True),
+            ("status", "Проверить доступность API-апстрима", True),
         ])
     except Exception:
         logger.debug("%s Не удалось зарегистрировать команды плагина.", LOGGER_PREFIX, exc_info=True)
@@ -1169,6 +1366,24 @@ def _register_telegram(c: Cardinal) -> None:
         tg.msg_handler(notice_handler, func=lambda m: (getattr(m, "text", "") or "").strip().lower().startswith("/notice"))
     except Exception:
         logger.warning("%s Не удалось подключить команды /notice.", LOGGER_PREFIX)
+        logger.debug("TRACEBACK", exc_info=True)
+
+    def stats_handler(message: Any) -> None:
+        threading.Thread(target=_stats_command, args=(c, tg, message), daemon=True).start()
+
+    try:
+        tg.msg_handler(stats_handler, func=lambda m: (getattr(m, "text", "") or "").strip().lower().startswith("/stats"))
+    except Exception:
+        logger.warning("%s Не удалось подключить команду /stats.", LOGGER_PREFIX)
+        logger.debug("TRACEBACK", exc_info=True)
+
+    def status_handler(message: Any) -> None:
+        threading.Thread(target=_status_command, args=(c, tg, message), daemon=True).start()
+
+    try:
+        tg.msg_handler(status_handler, func=lambda m: (getattr(m, "text", "") or "").strip().lower().startswith("/status"))
+    except Exception:
+        logger.warning("%s Не удалось подключить команду /status.", LOGGER_PREFIX)
         logger.debug("TRACEBACK", exc_info=True)
 
 
