@@ -1292,6 +1292,20 @@ async function handler(req, res) {
     } catch (error) {
       report.post = { error: error.name, message: error.message, code: error?.cause?.code, cause: String(error?.cause || '') };
     }
+    try {
+      const response = await fetchUpstream('/v1/chat/completions', { model: fallbackModel(), messages: [{ role: 'user', content: 'Say hi' }], max_tokens: 32 });
+      const text = await response.text();
+      report.gatewayChat = { status: response.status, keyed: Boolean(response._freezeraiKey), length: text.length, preview: text.slice(0, 240) };
+    } catch (error) {
+      report.gatewayChat = { error: error.name, message: error.message, code: error?.cause?.code, cause: String(error?.cause || '') };
+    }
+    try {
+      const response = await fetchUpstreamAnthropic('/messages', { model: 'claude-sonnet-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'Say hi' }] }, { headers: {} });
+      const text = await response.text();
+      report.gatewayAnthropic = { status: response.status, length: text.length, preview: text.slice(0, 240) };
+    } catch (error) {
+      report.gatewayAnthropic = { error: error.name, message: error.message, code: error?.cause?.code, cause: String(error?.cause || '') };
+    }
     return sendJson(res, 200, report);
   }
 
@@ -1510,6 +1524,12 @@ async function handler(req, res) {
     }
     if (error?.message === 'Request body is too large') {
       return sendJson(res, 413, { error: { message: 'The request is too large. Reduce the message size and try again.', type: 'invalid_request_error' } });
+    }
+    if (adminSecretMatches(headerValue(req.headers['x-admin-secret']))) {
+      return sendJson(res, 502, {
+        error: { message: 'The service is temporarily unavailable. Please try again later.', type: 'api_error' },
+        debug: { name: error?.name, message: error?.message, cause: String(error?.cause || error?.cause?.code || ''), stack: String(error?.stack || '').split('\n').slice(0, 5) },
+      });
     }
     return sendJson(res, 502, { error: { message: 'The service is temporarily unavailable. Please try again later.', type: 'api_error' } });
   }
