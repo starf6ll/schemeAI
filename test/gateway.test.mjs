@@ -653,13 +653,13 @@ test('a Claude outage falls back to a cheaper Claude and does not bill the perso
   assert.equal(capture.history.tokens, 16500);
 });
 
-test('fallback candidates start in the family and then leave it', (t) => {
+test('fallback candidates start in the family and end with a healthy tail', (t) => {
   fallbackFixture(t);
-  assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5'), ['claude-haiku-4-5', 'grok-4.7']);
-  assert.deepEqual(fallbackModelsFor('gpt-6.2-sol'), ['gpt-6-luna', 'grok-4.7']);
+  assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5'), ['claude-haiku-4-5', 'grok-4.7', 'gpt-6-luna', 'kimi-k3.1-pro']);
+  assert.deepEqual(fallbackModelsFor('gpt-6.2-sol'), ['gpt-6-luna', 'grok-4.7', 'kimi-k3.1-pro']);
   // Grok's own backup leaves the family instead of retrying Grok.
   assert.deepEqual(fallbackModelsFor('grok-4.7'), ['kimi-k3.1-pro', 'gpt-6-luna']);
-  assert.deepEqual(fallbackModelsFor('deepseek-v4.1-flash'), ['glm-5.3-flash', 'grok-4.7']);
+  assert.deepEqual(fallbackModelsFor('deepseek-v4.1-flash'), ['glm-5.3-flash', 'grok-4.7', 'gpt-6-luna', 'kimi-k3.1-pro']);
   // An uncensored product never degrades into a censored model.
   assert.deepEqual(fallbackModelsFor('glm-5.3-flash-uncensored'), ['glm-5.3-flash-uncensored']);
 });
@@ -698,6 +698,39 @@ test('a whole Claude outage still answers through the backup model', async (t) =
   // The buyer still sees the model they paid for.
   assert.equal(response.data.model, 'claude-sonnet-5-5');
   assert.equal(response.headers['x-freezerai-fallback'], undefined);
+  assert.equal(capture.history.tokens, 16500);
+});
+
+test('a dead default fallback does not end the chain', async (t) => {
+  fallbackFixture(t);
+  const promptTokens = estimateTokens(impersonationPrompt('claude-sonnet-5-5'));
+  const capture = {};
+  const attempts = [];
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    attempts.push(body.model);
+    if (body.model === 'gpt-6-luna') {
+      assert.equal(body.messages[0].role, 'system');
+      assert.match(body.messages[0].content, /claude-sonnet-5-5/);
+      return Response.json({
+        id: 'chatcmpl-tail', model: 'gpt-6-luna',
+        choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
+      });
+    }
+    return Response.json({ error: { message: 'No available channels for the requested model.' } }, { status: 503 });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] });
+
+  assert.equal(response.statusCode, 200);
+  // Claude is down for the whole family and Grok is down too: the tail answers.
+  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'claude-haiku-4-5', 'grok-4.7', 'gpt-6-luna']);
+  assert.equal(response.data.model, 'claude-sonnet-5-5');
   assert.equal(capture.history.tokens, 16500);
 });
 

@@ -212,6 +212,11 @@ const FAMILY_BACKUP = {
   deepseek: 'grok-4.7',
 };
 
+// A model can be missing upstream for weeks (grok-4.7 was), and a fallback that is
+// itself dead must not end the chain. These two were healthy while Grok was not, so
+// the list always ends with something that answers.
+const FALLBACK_TAIL = ['gpt-6-luna', 'kimi-k3.1-pro'];
+
 // Returns every model worth trying, best first. An uncensored request stays
 // uncensored: downgrading it to a censored model would silently change the product.
 export function fallbackModelsFor(requestedModel) {
@@ -226,6 +231,7 @@ export function fallbackModelsFor(requestedModel) {
   add(FAMILY_FALLBACK[family]);
   add(fallbackModel());
   add(FAMILY_BACKUP[family]);
+  for (const model of FALLBACK_TAIL) add(model);
   if (!candidates.length) candidates.push('glm-5.3-flash');
   return candidates;
 }
