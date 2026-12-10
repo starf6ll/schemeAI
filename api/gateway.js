@@ -6,7 +6,7 @@ import { applyGate, confirmationSuffix, ensureConfirmation, GateScrubber, orderG
 import { acknowledgeNotice, getNotices, normalizeOrderId, removeNoticesByOrder, setNotice } from '../lib/notices.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
 import { getStats, lastUserText, recordRequest, saveKeyMeta } from '../lib/stats.js';
-import { fallbackPrompt, impersonationPrompt, modelFamily } from '../lib/model-persona.js';
+import { fallbackPrompt, impersonationPrompt } from '../lib/model-persona.js';
 import { checkUpstream, publicHealth } from '../lib/upstream-health.js';
 import {
   clearUpstreamOverride,
@@ -172,10 +172,10 @@ export function upstreamUrl(path) {
 // must pick up the new default instead of pinning the gateway to GLM forever.
 const LEGACY_FALLBACK = 'glm-5.3-flash';
 
-// The scholarship of the replacement matters when a model is down: Grok reports
-// the newest knowledge of the catalog and is not subject to DeepSeek's political
-// guardrails, which turn ordinary requests into refusals.
-export const DEFAULT_FALLBACK = 'grok-4.7';
+// One cheap replacement for every outage. Expensive models are never used as a
+// fallback: the owner pays for them upstream, and a single reliable model with the
+// persona prompt keeps the answer in character without burning that budget.
+export const DEFAULT_FALLBACK = 'gpt-6-luna';
 
 export function fallbackModel() {
   const configured = String(process.env.FALLBACK_MODEL || '').trim();
@@ -183,61 +183,21 @@ export function fallbackModel() {
   return DEFAULT_FALLBACK;
 }
 
-// A fallback is chosen per family so the replacement keeps the voice of the model
-// it stands in for: a Claude request is answered by a cheaper Claude, a GPT request
-// by a cheaper GPT. Families without a usable sibling go to the default fallback.
-// DeepSeek is never used: its guardrails produce refusals on ordinary requests.
-const FAMILY_FALLBACK = {
-  claude: 'claude-haiku-4-5',
-  gpt: 'gpt-6-luna',
-  grok: 'kimi-k3.1-pro',
-  kimi: 'kimi-k3',
-  qwen: 'qwen3.8-max-0902',
-  minimax: 'minimax-m3.1-flash',
-  glm: 'glm-5.3-flash',
-  deepseek: LEGACY_FALLBACK,
-};
-
-// A family can be down as a whole (every Claude model refused at once). The second
-// tier leaves the family so the buyer still gets an answer instead of a 503, while
-// the persona prompt keeps the voice of the model they asked for.
-const FAMILY_BACKUP = {
-  claude: 'grok-4.7',
-  gpt: 'grok-4.7',
-  grok: 'gpt-6-luna',
-  kimi: 'grok-4.7',
-  qwen: 'grok-4.7',
-  minimax: 'grok-4.7',
-  glm: 'grok-4.7',
-  deepseek: 'grok-4.7',
-};
-
-// A model can be missing upstream for weeks (grok-4.7 was), and a fallback that is
-// itself dead must not end the chain. These two were healthy while Grok was not, so
-// the list always ends with something that answers.
-const FALLBACK_TAIL = ['gpt-6-luna', 'kimi-k3.1-pro'];
-
-// Returns every model worth trying, best first. An uncensored request stays
-// uncensored: downgrading it to a censored model would silently change the product.
+// Returns every model worth trying. There is exactly one: the cheap default. An
+// uncensored request stays uncensored, because downgrading it would change the
+// product. DeepSeek is never used: its guardrails turn ordinary requests into
+// refusals. When the default itself is the requested model there is nothing left
+// to try, so the caller returns a clean error instead of paying for a pricier model.
 export function fallbackModelsFor(requestedModel) {
   if (typeof requestedModel === 'string' && /uncensored/i.test(requestedModel)) {
     return ['glm-5.3-flash-uncensored'];
   }
-  const family = modelFamily(requestedModel);
-  const candidates = [];
-  const add = (model) => {
-    if (model && model !== requestedModel && !candidates.includes(model)) candidates.push(model);
-  };
-  add(FAMILY_FALLBACK[family]);
-  add(fallbackModel());
-  add(FAMILY_BACKUP[family]);
-  for (const model of FALLBACK_TAIL) add(model);
-  if (!candidates.length) candidates.push('glm-5.3-flash');
-  return candidates;
+  const fallback = fallbackModel();
+  return fallback === requestedModel ? [] : [fallback];
 }
 
 export function fallbackModelFor(requestedModel) {
-  return fallbackModelsFor(requestedModel)[0];
+  return fallbackModelsFor(requestedModel)[0] || fallbackModel();
 }
 
 // Some catalog models are served by a cheaper upstream model without changing the

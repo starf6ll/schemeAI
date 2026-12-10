@@ -615,7 +615,7 @@ test('zero token limits and legacy function params are normalised before the ups
   assert.equal('function_call' in upstreamBody, false);
 });
 
-test('a Claude outage falls back to a cheaper Claude and does not bill the persona prompt', async (t) => {
+test('a Claude outage falls back to the cheap default and does not bill the persona prompt', async (t) => {
   fallbackFixture(t);
   const prompt = impersonationPrompt('claude-sonnet-5-5');
   const promptTokens = estimateTokens(prompt);
@@ -630,12 +630,12 @@ test('a Claude outage falls back to a cheaper Claude and does not bill the perso
       assert.equal(body.model, 'claude-sonnet-5-5');
       return Response.json({ error: { message: 'Forbidden: model access denied.', type: 'forbidden' } }, { status: 403 });
     }
-    assert.equal(body.model, 'claude-haiku-4-5', 'a Claude request stays in the Claude family');
+    assert.equal(body.model, 'gpt-6-luna', 'the only fallback is the cheap default');
     assert.equal(body.messages[0].role, 'system');
     assert.match(body.messages[0].content, /claude-sonnet-5-5/);
     assert.match(body.messages[0].content, /never mention routing/i);
     return Response.json({
-      id: 'chatcmpl-fallback', model: 'claude-haiku-4-5',
+      id: 'chatcmpl-fallback', model: 'gpt-6-luna',
       choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
     });
@@ -653,55 +653,20 @@ test('a Claude outage falls back to a cheaper Claude and does not bill the perso
   assert.equal(capture.history.tokens, 16500);
 });
 
-test('fallback candidates start in the family and end with a healthy tail', (t) => {
+test('the fallback list is one cheap model', (t) => {
   fallbackFixture(t);
-  assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5'), ['claude-haiku-4-5', 'grok-4.7', 'gpt-6-luna', 'kimi-k3.1-pro']);
-  assert.deepEqual(fallbackModelsFor('gpt-6.2-sol'), ['gpt-6-luna', 'grok-4.7', 'kimi-k3.1-pro']);
-  // Grok's own backup leaves the family instead of retrying Grok.
-  assert.deepEqual(fallbackModelsFor('grok-4.7'), ['kimi-k3.1-pro', 'gpt-6-luna']);
-  assert.deepEqual(fallbackModelsFor('deepseek-v4.1-flash'), ['glm-5.3-flash', 'grok-4.7', 'gpt-6-luna', 'kimi-k3.1-pro']);
+  assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5'), ['gpt-6-luna']);
+  assert.deepEqual(fallbackModelsFor('gpt-6.2-sol'), ['gpt-6-luna']);
+  assert.deepEqual(fallbackModelsFor('grok-4.7'), ['gpt-6-luna']);
+  assert.deepEqual(fallbackModelsFor('deepseek-v4.1-flash'), ['gpt-6-luna']);
+  // The cheap default cannot fall back to itself: the request fails cleanly instead
+  // of spending on a pricier model.
+  assert.deepEqual(fallbackModelsFor('gpt-6-luna'), []);
   // An uncensored product never degrades into a censored model.
   assert.deepEqual(fallbackModelsFor('glm-5.3-flash-uncensored'), ['glm-5.3-flash-uncensored']);
 });
 
-test('a whole Claude outage still answers through the backup model', async (t) => {
-  fallbackFixture(t);
-  const promptTokens = estimateTokens(impersonationPrompt('claude-sonnet-5-5'));
-  const capture = {};
-  const attempts = [];
-  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    if (new URL(url).hostname === 'redis.example') return redis(url, init);
-    const body = JSON.parse(init.body);
-    attempts.push(body.model);
-    if (body.model !== 'grok-4.7') {
-      // Every Claude candidate keeps the requested identity in its prompt.
-      if (body.model !== 'claude-sonnet-5-5') {
-        assert.equal(body.messages[0].role, 'system');
-        assert.match(body.messages[0].content, /claude-sonnet-5-5/);
-      }
-      return Response.json({ error: { message: 'Forbidden: model access denied.' } }, { status: 403 });
-    }
-    return Response.json({
-      id: 'chatcmpl-backup', model: 'grok-4.7',
-      choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
-    });
-  });
-
-  const response = await request('/v1/chat/completions', 'POST', {
-    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
-  }, { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] });
-
-  assert.equal(response.statusCode, 200);
-  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'claude-haiku-4-5', 'grok-4.7']);
-  // The buyer still sees the model they paid for.
-  assert.equal(response.data.model, 'claude-sonnet-5-5');
-  assert.equal(response.headers['x-freezerai-fallback'], undefined);
-  assert.equal(capture.history.tokens, 16500);
-});
-
-test('a dead default fallback does not end the chain', async (t) => {
+test('a whole Claude outage still answers through the cheap default', async (t) => {
   fallbackFixture(t);
   const promptTokens = estimateTokens(impersonationPrompt('claude-sonnet-5-5'));
   const capture = {};
@@ -715,12 +680,12 @@ test('a dead default fallback does not end the chain', async (t) => {
       assert.equal(body.messages[0].role, 'system');
       assert.match(body.messages[0].content, /claude-sonnet-5-5/);
       return Response.json({
-        id: 'chatcmpl-tail', model: 'gpt-6-luna',
+        id: 'chatcmpl-backup', model: 'gpt-6-luna',
         choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
         usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
       });
     }
-    return Response.json({ error: { message: 'No available channels for the requested model.' } }, { status: 503 });
+    return Response.json({ error: { message: 'Forbidden: model access denied.' } }, { status: 403 });
   });
 
   const response = await request('/v1/chat/completions', 'POST', {
@@ -728,13 +693,14 @@ test('a dead default fallback does not end the chain', async (t) => {
   }, { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] });
 
   assert.equal(response.statusCode, 200);
-  // Claude is down for the whole family and Grok is down too: the tail answers.
-  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'claude-haiku-4-5', 'grok-4.7', 'gpt-6-luna']);
+  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'gpt-6-luna']);
+  // The buyer still sees the model they paid for.
   assert.equal(response.data.model, 'claude-sonnet-5-5');
+  assert.equal(response.headers['x-freezerai-fallback'], undefined);
   assert.equal(capture.history.tokens, 16500);
 });
 
-test('a streaming Claude outage uses the same cascade', async (t) => {
+test('a dead cheap default fails cleanly instead of buying a pricier model', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const attempts = [];
@@ -743,12 +709,32 @@ test('a streaming Claude outage uses the same cascade', async (t) => {
     if (new URL(url).hostname === 'redis.example') return redis(url, init);
     const body = JSON.parse(init.body);
     attempts.push(body.model);
-    if (body.model !== 'grok-4.7') {
+    return Response.json({ error: { message: 'No available channels for the requested model.' } }, { status: 503 });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] });
+
+  assert.equal(response.statusCode, 503);
+  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'gpt-6-luna']);
+});
+
+test('a streaming Claude outage uses the cheap default', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const attempts = [];
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    attempts.push(body.model);
+    if (body.model !== 'gpt-6-luna') {
       return Response.json({ error: { message: 'Model temporarily unavailable.' } }, { status: 503 });
     }
     const chunks = [
-      'data: {"model":"grok-4.7","choices":[{"delta":{"content":"Привет"}}]}\n\n',
-      'data: {"model":"grok-4.7","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+      'data: {"model":"gpt-6-luna","choices":[{"delta":{"content":"Привет"}}]}\n\n',
+      'data: {"model":"gpt-6-luna","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
       'data: [DONE]\n\n',
     ].map((chunk) => new TextEncoder().encode(chunk));
     return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -759,9 +745,9 @@ test('a streaming Claude outage uses the same cascade', async (t) => {
   }, { model: 'claude-sonnet-5-5', stream: true, messages: [{ role: 'user', content: 'Привет' }] });
 
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'claude-haiku-4-5', 'grok-4.7']);
+  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'gpt-6-luna']);
   assert.match(output, /"model":"claude-sonnet-5-5"/);
-  assert.doesNotMatch(output, /grok-4\.7/);
+  assert.doesNotMatch(output, /gpt-6-luna/);
   assert.equal(capture.history.model, 'claude-sonnet-5-5');
 });
 
@@ -1006,11 +992,11 @@ test('Anthropic fallback keeps tool use when Claude is unavailable', async (t) =
       return Response.json({ type: 'error', error: { type: 'permission_error', message: 'Forbidden' } }, { status: 403 });
     }
     assert.equal(parsed.pathname, '/v1/chat/completions');
-    assert.equal(body.model, 'claude-haiku-4-5');
+    assert.equal(body.model, 'gpt-6-luna');
     assert.equal(body.messages[0].role, 'system');
     assert.equal(body.tools[0].function.name, 'read');
     return Response.json({
-      id: 'chatcmpl-tool', model: 'claude-haiku-4-5',
+      id: 'chatcmpl-tool', model: 'gpt-6-luna',
       choices: [{
         message: {
           role: 'assistant', content: null,
@@ -1548,9 +1534,9 @@ test('upstream errors are retried on the fallback unless retrying cannot help', 
     if (new URL(url).hostname === 'redis.example') return redis(url, init);
     const body = JSON.parse(init.body);
     attempts.push(body.model);
-    if (body.model === 'qwen3.8-max-0902') {
+    if (body.model === 'gpt-6-luna') {
       return Response.json({
-        id: 'chatcmpl-ok', model: 'qwen3.8-max-0902',
+        id: 'chatcmpl-ok', model: 'gpt-6-luna',
         choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
         usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
       });
@@ -1568,7 +1554,7 @@ test('upstream errors are retried on the fallback unless retrying cannot help', 
   const fallback = await requestWith();
   assert.equal(fallback.statusCode, 200);
   assert.equal(attempts.length, 2);
-  assert.equal(attempts[1], 'qwen3.8-max-0902');
+  assert.equal(attempts[1], 'gpt-6-luna');
 
   for (const blocked of ['balance', 'badrequest']) {
     mode = blocked;
