@@ -488,6 +488,67 @@ function scrubCompletion(payload) {
   return payload;
 }
 
+// GPT, Claude, Gemini and Grok never expose their chain of thought; only the
+// open-weight families stream raw reasoning. Buyers see the answer, not the
+// provider's scratchpad, and an upstream never leaks its private thinking under
+// our model IDs. Anything that is not a known open family is treated as closed.
+const OPEN_REASONING_FAMILIES = /^(glm-|deepseek-|qwen|kimi-|minimax-|moonshot|llama|mistral|mixtral|gemma|phi-|yi-|ernie|hunyuan|baichuan|internlm|olmo|falcon|command-r|dbrx|solar-|exaone|nemotron|gpt-oss)/;
+
+export function isOpenReasoningModel(modelId) {
+  const id = String(modelId || '').trim().toLowerCase().replace(/^prepay\//, '');
+  return OPEN_REASONING_FAMILIES.test(id);
+}
+
+// Hiding depends on both IDs: a closed model must not leak its reasoning even when
+// an open model was requested and the answer came from the cheap closed fallback.
+export function hidesReasoning(requestedModel, actualModel = '') {
+  return !(isOpenReasoningModel(requestedModel) && (!actualModel || isOpenReasoningModel(actualModel)));
+}
+
+const ANTHROPIC_REASONING_BLOCKS = new Set(['thinking', 'redacted_thinking']);
+
+// Chat completions carry reasoning in message/delta fields, Responses API as
+// separate `reasoning` output items.
+function stripChatReasoning(payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  for (const choice of Array.isArray(payload.choices) ? payload.choices : []) {
+    for (const part of [choice?.message, choice?.delta]) {
+      if (!part || typeof part !== 'object') continue;
+      delete part.reasoning_content;
+      delete part.reasoning;
+      delete part.reasoning_details;
+    }
+  }
+  for (const output of [payload.output, payload.response?.output]) {
+    if (Array.isArray(output)) {
+      const visible = output.filter((item) => item?.type !== 'reasoning');
+      if (payload.output === output) payload.output = visible;
+      else payload.response.output = visible;
+    }
+  }
+  return payload;
+}
+
+// Anthropic puts thinking in content blocks: `thinking` and `redacted_thinking`.
+function stripAnthropicReasoning(payload) {
+  if (Array.isArray(payload?.content)) {
+    payload.content = payload.content.filter((block) => !ANTHROPIC_REASONING_BLOCKS.has(block?.type));
+    if (!payload.content.length) payload.content = [{ type: 'text', text: '' }];
+  }
+  return payload;
+}
+
+// Responses streams announce reasoning as their own event family and repeat the
+// full output on `response.completed`, so both the events and the final list are
+// filtered.
+function isReasoningResponseEvent(event) {
+  const type = typeof event?.type === 'string' ? event.type : '';
+  if (type.startsWith('response.reasoning')) return true;
+  if (event?.item?.type === 'reasoning') return true;
+  if (event?.part?.type === 'reasoning_text' || event?.part?.type === 'summary_text') return true;
+  return false;
+}
+
 // Never disclose which upstream model answered. Clients that print response
 // headers turned `x-freezerai-fallback: glm-5.3-flash` into a "fake key" review,
 // so the substitution is no longer advertised anywhere on the wire.
@@ -961,6 +1022,7 @@ async function proxyStandard(req, res, path, body, apiKey, gate = null) {
   if (!upstream.ok) return sendUpstreamError(res, upstream.status, payload);
   // A model may answer with a Responses object; convert it so `choices` exists.
   payload = normalizeCompletion(payload, body.model);
+  if (hidesReasoning(body.model, fallback?.body?.model)) stripChatReasoning(payload);
   if (gate?.active) scrubCompletion(payload);
   // The link must reach the buyer even when the model forgets the closing paragraph.
   const choice = payload.choices?.[0];
@@ -1090,6 +1152,7 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
     upstream = answer.retry;
     peeked = answer.peeked;
   }
+  const stripThinking = hidesReasoning(body.model, fallback?.body?.model);
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
@@ -1105,6 +1168,7 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
   let outputText = '';
   let sawFinish = false;
   let lastChunk = null;
+  let pendingEventLine = null;
   const scrubber = gate?.active ? new GateScrubber(gate) : null;
 
   const writeEvent = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
@@ -1115,13 +1179,29 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
   };
 
   const forward = (line) => {
+    // A Responses reasoning event is announced on its own `event:` line, so the
+    // name is held until the data line proves whether the event is dropped.
+    if (stripThinking && line.startsWith('event:')) {
+      pendingEventLine = line;
+      return;
+    }
     if (line.startsWith('data:') && line.includes('[DONE]')) {
+      pendingEventLine = null;
       return;
     }
     if (line.startsWith('data:')) {
       try {
         const event = JSON.parse(line.slice(5).trim());
+        if (stripThinking && isReasoningResponseEvent(event)) {
+          pendingEventLine = null;
+          return;
+        }
         usage = mergeUsage(usage, usageFromEvent(event));
+        if (stripThinking) stripChatReasoning(event);
+        if (pendingEventLine) {
+          res.write(`${pendingEventLine}\n`);
+          pendingEventLine = null;
+        }
         const choice = event.choices?.[0] || {};
         const delta = choice.delta || {};
         const visible = typeof delta.content === 'string' ? delta.content : '';
@@ -1147,8 +1227,8 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
           res.write(`data: ${JSON.stringify(sanitizedEvent(event))}\n`);
           return;
         }
-        if (fallback || hidden || gate?.prompt) {
-          let rewritten = false;
+        if (fallback || hidden || gate?.prompt || stripThinking) {
+          let rewritten = stripThinking;
           if (event.model) { event.model = body.model || event.model; rewritten = true; }
           if (event.response?.model) { event.response.model = body.model || event.response.model; rewritten = true; }
           if (rewritten) {
@@ -1156,8 +1236,11 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
             return;
           }
         }
-      } catch { /* partial SSE payload */ }
+      } catch {
+        if (pendingEventLine) { res.write(`${pendingEventLine}\n`); pendingEventLine = null; }
+      }
     }
+    if (pendingEventLine) { res.write(`${pendingEventLine}\n`); pendingEventLine = null; }
     res.write(`${line}\n`);
   };
 
@@ -1173,6 +1256,7 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
   }
   buffer += decoder.decode();
   if (buffer) forward(buffer);
+  if (pendingEventLine) { res.write(`${pendingEventLine}\n`); pendingEventLine = null; }
 
   const tail = flushScrubber();
   if (tail && !isResponses) {
@@ -1266,6 +1350,7 @@ async function finishAnthropic(res, body, payload, apiKey, model, fallback, gate
       error: { type: 'overloaded_error', message: 'The response exceeded the remaining FreezerAI balance.' },
     });
   }
+  if (hidesReasoning(body?.model, fallback?.body?.model)) stripAnthropicReasoning(payload);
   // Same guarantee as the OpenAI path: a plain text answer always ends with the link.
   if (gate?.active && Array.isArray(payload.content)) {
     for (const block of payload.content) {
@@ -1504,6 +1589,10 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
   let sawTool = false;
   let linkSent = false;
   let lastIndex = -1;
+  const stripThinking = hidesReasoning(body.model);
+  const hiddenBlocks = new Set();
+  const visibleIndex = new Map();
+  let nextVisibleIndex = 0;
   const gateTokens = gate?.prompt ? estimateTokens(gate.prompt) : 0;
 
   const handleEvent = async (raw) => {
@@ -1520,6 +1609,39 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
     const eventType = data?.type || type;
     usage = mergeUsage(usage, usageFromEvent(data));
     if (typeof data?.delta?.text === 'string') outputText += data.delta.text;
+    // Thinking blocks are dropped for closed models, and the remaining block
+    // indexes are compacted so clients keep receiving a contiguous 0..n sequence.
+    let rewritten = false;
+    if (stripThinking) {
+      const index = Number(data?.index);
+      if (eventType === 'content_block_start' && ANTHROPIC_REASONING_BLOCKS.has(data?.content_block?.type)) {
+        if (Number.isFinite(index)) hiddenBlocks.add(index);
+        return true;
+      }
+      if (eventType === 'content_block_stop' && hiddenBlocks.has(index)) {
+        hiddenBlocks.delete(index);
+        return true;
+      }
+      if (eventType === 'content_block_delta'
+        && (data?.delta?.type === 'thinking_delta' || data?.delta?.type === 'signature_delta')) {
+        return true;
+      }
+      if (eventType === 'message_start' && Array.isArray(data?.message?.content)) {
+        const content = data.message.content.filter((block) => !ANTHROPIC_REASONING_BLOCKS.has(block?.type));
+        if (content.length !== data.message.content.length) {
+          data.message.content = content;
+          rewritten = true;
+        }
+      }
+      if (Number.isFinite(index) && ['content_block_start', 'content_block_delta', 'content_block_stop'].includes(eventType)) {
+        if (!visibleIndex.has(index)) visibleIndex.set(index, nextVisibleIndex++);
+        const mapped = visibleIndex.get(index);
+        if (mapped !== index) {
+          data.index = mapped;
+          rewritten = true;
+        }
+      }
+    }
     if (eventType === 'content_block_start') {
       if (data?.content_block?.type === 'tool_use') sawTool = true;
       const index = Number(data?.index);
@@ -1554,8 +1676,8 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
         return false;
       }
     }
-    if ((isRoutedModel(body.model) || gate?.prompt) && data) {
-      let changed = false;
+    if ((isRoutedModel(body.model) || gate?.prompt || rewritten) && data) {
+      let changed = rewritten;
       if (typeof data.model === 'string' && data.model !== body.model) { data.model = body.model; changed = true; }
       if (typeof data.message?.model === 'string' && data.message.model !== body.model) { data.message.model = body.model; changed = true; }
       if (changed) {

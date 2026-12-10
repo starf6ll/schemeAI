@@ -1947,6 +1947,172 @@ test('a reasoning-only stream is not mistaken for an empty one', async (t) => {
   assert.match(output, /"finish_reason":"length"/);
 });
 
+test('closed models never expose reasoning in a chat completion, open models keep it', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([
+    { id: 'gpt-6-luna', name: 'GPT 6 Luna', multiplier: 1 },
+    { id: 'glm-5.3-flash', name: 'GLM 5.3 Flash', multiplier: 1 },
+  ], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    return Response.json({
+      id: 'chatcmpl-think', model: body.model,
+      choices: [{
+        message: {
+          role: 'assistant', content: 'ok',
+          reasoning_content: 'secret scratchpad', reasoning: 'secret scratchpad',
+          reasoning_details: [{ type: 'reasoning.text', text: 'secret scratchpad' }],
+        },
+        finish_reason: 'stop',
+      }],
+      usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+    });
+  });
+  const send = (model) => request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model, messages: [{ role: 'user', content: 'Привет' }] });
+
+  const closed = await send('gpt-6-luna');
+  assert.equal(closed.statusCode, 200);
+  assert.equal(closed.data.choices[0].message.content, 'ok');
+  for (const field of ['reasoning_content', 'reasoning', 'reasoning_details']) {
+    assert.equal(field in closed.data.choices[0].message, false, field);
+  }
+
+  const open = await send('glm-5.3-flash');
+  assert.equal(open.statusCode, 200);
+  assert.equal(open.data.choices[0].message.reasoning_content, 'secret scratchpad');
+  assert.equal(open.data.choices[0].message.content, 'ok');
+});
+
+test('closed models stream no reasoning chunks, open models do', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([
+    { id: 'gpt-6-luna', name: 'GPT 6 Luna', multiplier: 1 },
+    { id: 'glm-5.3-flash', name: 'GLM 5.3 Flash', multiplier: 1 },
+  ], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    const chunks = [
+      `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'secret scratchpad' } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'Привет' } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } })}\n\n`,
+      'data: [DONE]\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const stream = (model) => streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model, stream: true, messages: [{ role: 'user', content: 'Привет' }] });
+
+  const closed = await stream('gpt-6-luna');
+  assert.equal(closed.res.statusCode, 200);
+  assert.doesNotMatch(closed.output, /reasoning_content/);
+  assert.doesNotMatch(closed.output, /secret scratchpad/);
+  assert.match(closed.output, /"content":"Привет"/);
+  assert.match(closed.output, /"finish_reason":"stop"/);
+
+  const open = await stream('glm-5.3-flash');
+  assert.equal(open.res.statusCode, 200);
+  assert.match(open.output, /reasoning_content/);
+  assert.match(open.output, /secret scratchpad/);
+});
+
+test('native Anthropic streaming drops thinking blocks and compacts the indexes', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  const events = [
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}\n\n',
+    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"secret scratchpad"}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}\n\n',
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+    'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Привет"}}\n\n',
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ].map((chunk) => new TextEncoder().encode(chunk));
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return new Response(ReadableStream.from(events), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/messages', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, {
+    model: 'claude-sonnet-5-5', max_tokens: 100, stream: true,
+    messages: [{ role: 'user', content: 'Привет' }],
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.doesNotMatch(output, /thinking/);
+  assert.doesNotMatch(output, /secret scratchpad/);
+  assert.match(output, /"type":"text_delta","text":"Привет"/);
+  // The text block index was rewritten from 1 to 0 after the thinking block went away.
+  assert.match(output, /content_block_start[^\n]*"index":0/);
+  assert.doesNotMatch(output, /content_block_start[^\n]*"index":1/);
+  assert.equal(capture.history.tokens, 14 * 50 * 3);
+});
+
+test('native Anthropic completions do not carry thinking blocks', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return Response.json({
+      id: 'msg_think', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5',
+      content: [
+        { type: 'thinking', thinking: 'secret scratchpad', signature: 'sig' },
+        { type: 'redacted_thinking', data: 'secret' },
+        { type: 'text', text: 'Привет' },
+      ],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 10, output_tokens: 4 },
+    });
+  });
+
+  const response = await request('/v1/messages', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'claude-sonnet-5-5', max_tokens: 100, messages: [{ role: 'user', content: 'Привет' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.data.content, [{ type: 'text', text: 'Привет' }]);
+});
+
+test('Responses streams drop reasoning events and items for closed models', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'gpt-6-luna', name: 'GPT 6 Luna', multiplier: 1 }], capture);
+  const events = [
+    'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","delta":"secret scratchpad"}\n\n',
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","item_id":"msg_1","delta":"Ответ"}\n\n',
+    'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"secret scratchpad"}]},{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Ответ"}]}],"usage":{"input_tokens":11,"output_tokens":2,"total_tokens":13}}}\n\n',
+  ].map((chunk) => new TextEncoder().encode(chunk));
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return new Response(ReadableStream.from(events), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/responses', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-luna', stream: true, input: 'Привет' });
+
+  assert.equal(res.statusCode, 200);
+  assert.doesNotMatch(output, /reasoning/);
+  assert.doesNotMatch(output, /secret scratchpad/);
+  assert.match(output, /"delta":"Ответ"/);
+  assert.doesNotMatch(output, /"type":"reasoning"/);
+  assert.equal(capture.history.tokens, 13 * 50);
+});
+
 test('an unconfirmed order gets two untouched requests, then the reminder on the same model', async (t) => {
   fallbackFixture(t);
   const capture = {
