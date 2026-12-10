@@ -1742,9 +1742,15 @@ async function handler(req, res) {
         ? body.messages
         : [{ role: 'user', content: 'ping' }];
       const base = { model, messages, max_tokens: Number(body.max_tokens) || 64, stream: false };
+      const customSystem = body.system === undefined ? undefined : String(body.system || '');
       const attempts = [];
       for (const candidate of fallbackModelsFor(model)) {
         const fallback = fallbackRequest('/chat/completions', base, model, candidate);
+        if (customSystem !== undefined) {
+          fallback.body.messages = customSystem
+            ? [{ role: 'system', content: customSystem }, ...messages]
+            : [...messages];
+        }
         const response = await fetchUpstream('/chat/completions', fallback.body);
         const raw = await response.text();
         let payload = null;
