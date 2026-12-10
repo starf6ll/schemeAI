@@ -517,6 +517,10 @@ function stripChatReasoning(payload) {
       delete part.reasoning_content;
       delete part.reasoning;
       delete part.reasoning_details;
+      delete part.thinking;
+      if (Array.isArray(part.content)) {
+        part.content = part.content.filter((block) => !['reasoning', 'thinking', 'redacted_thinking'].includes(block?.type));
+      }
     }
   }
   for (const output of [payload.output, payload.response?.output]) {
