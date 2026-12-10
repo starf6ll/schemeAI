@@ -40,6 +40,7 @@
     { "source": "/api/admin/upstream", "destination": "/api/gateway?route=/admin/upstream" },
     { "source": "/api/admin/stats", "destination": "/api/gateway?route=/admin/stats" },
     { "source": "/api/admin/health", "destination": "/api/gateway?route=/admin/health" },
+    { "source": "/api/admin/probe", "destination": "/api/gateway?route=/admin/probe" },
     { "source": "/api/admin/key-meta", "destination": "/api/gateway?route=/admin/key-meta" },
     { "source": "/api/telegram/webhook", "destination": "/api/gateway?route=/telegram/webhook" }
   ]

@@ -46,6 +46,7 @@ function pathnameFrom(req) {
   if (path === '/api/admin/upstream') return '/admin/upstream';
   if (path === '/api/admin/stats') return '/admin/stats';
   if (path === '/api/admin/health') return '/admin/health';
+  if (path === '/api/admin/probe') return '/admin/probe';
   if (path === '/api/admin/key-meta') return '/admin/key-meta';
   if (path === '/api/site-data/status') return '/site-data/status';
   return path;
@@ -1725,6 +1726,39 @@ async function handler(req, res) {
       const stats = await getStats();
       if (!stats) return sendJson(res, 503, { error: { message: 'Statistics need Redis to be configured.', type: 'configuration_error' } });
       return sendJson(res, 200, { ok: true, ...stats });
+    } catch (error) {
+      return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
+    }
+  }
+
+  if (path === '/admin/probe') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'Use POST.' } }, { allow: 'POST' });
+    if (!adminRequestAllowed(req)) return adminForbidden(res, 'Admin probes are forbidden.');
+    try {
+      const body = await readJsonBody(req);
+      const model = String(body.model || '').trim();
+      if (!model) return sendJson(res, 400, { error: { message: 'A model is required.', type: 'invalid_request_error' } });
+      const messages = Array.isArray(body.messages) && body.messages.length
+        ? body.messages
+        : [{ role: 'user', content: 'ping' }];
+      const base = { model, messages, max_tokens: Number(body.max_tokens) || 64, stream: false };
+      const attempts = [];
+      for (const candidate of fallbackModelsFor(model)) {
+        const fallback = fallbackRequest('/chat/completions', base, model, candidate);
+        const response = await fetchUpstream('/chat/completions', fallback.body);
+        const raw = await response.text();
+        let payload = null;
+        try { payload = JSON.parse(raw); } catch { payload = null; }
+        const text = payload?.choices?.[0]?.message?.content;
+        attempts.push({
+          model: candidate,
+          status: response.status,
+          ok: response.ok && !payload?.error,
+          content: typeof text === 'string' ? text.slice(0, 160) : '',
+          error: response.ok && !payload?.error ? '' : upstreamText(payload).slice(0, 240),
+        });
+      }
+      return sendJson(res, 200, { ok: true, model, attempts });
     } catch (error) {
       return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
     }
