@@ -891,6 +891,10 @@ function openAIToAnthropic(data, requestedModel) {
   }
   if (!content.length) content.push({ type: 'text', text: '' });
   const hasTools = content.some((block) => block.type === 'tool_use');
+  // Anthropic keeps cached input outside input_tokens, so the shim has to split it
+  // out again: otherwise the gateway sees a plain prompt and bills the cache at the
+  // full price even though upstream cached it.
+  const cached = usage.cached_input_tokens || 0;
   return {
     id: data.id || `msg_${Date.now()}`,
     type: 'message',
@@ -899,7 +903,11 @@ function openAIToAnthropic(data, requestedModel) {
     content,
     stop_reason: choice.finish_reason === 'length' ? 'max_tokens' : hasTools ? 'tool_use' : 'end_turn',
     stop_sequence: null,
-    usage: { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens },
+    usage: {
+      input_tokens: usage.fresh_input_tokens ?? usage.input_tokens,
+      output_tokens: usage.output_tokens,
+      ...(cached ? { cache_read_input_tokens: cached } : {}),
+    },
   };
 }
 

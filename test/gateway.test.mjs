@@ -1268,6 +1268,39 @@ test('a broken native Anthropic endpoint falls back to the OpenAI shim', async (
   assert.equal(capture.history.tokens, 7 * 50 * 3);
 });
 
+test('the Anthropic shim bills cached prompt input at the cache multiplier', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'redis.example') return redis(url, init);
+    if (parsed.pathname === '/v1/messages') {
+      return Response.json({ type: 'error', error: { type: 'not_found_error', message: 'Messages endpoint unsupported' } }, { status: 404 });
+    }
+    return Response.json({
+      id: 'chatcmpl-shim-cache', model: 'claude-sonnet-5-5',
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: 10000, completion_tokens: 100, total_tokens: 10100,
+        prompt_tokens_details: { cached_tokens: 8000 },
+      },
+    });
+  });
+
+  const response = await request('/v1/messages', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'claude-sonnet-5-5', max_tokens: 50, messages: [{ role: 'user', content: 'hi' }] });
+
+  assert.equal(response.statusCode, 200);
+  // The client sees Anthropic usage: 2 000 fresh and 8 000 cached.
+  assert.equal(response.data.usage.input_tokens, 2000);
+  assert.equal(response.data.usage.cache_read_input_tokens, 8000);
+  // 2 000 fresh + 8 000 × 0.2 + 100 output = 3 700 tokens, ×50 ×3 = 555 000.
+  assert.equal(response.headers['x-freezerai-charged-tokens'], '555000');
+  assert.equal(capture.history.tokens, 555000);
+});
+
 test('admin credit adds arbitrary tokens only with the admin secret', async (t) => {
   fallbackFixture(t);
   process.env.ADMIN_CREDIT_SECRET = 'admin-fixture';
