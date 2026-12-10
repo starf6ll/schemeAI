@@ -2232,6 +2232,25 @@ test('a broken client request is not retried with another key', async (t) => {
   assert.deepEqual(seen, ['Bearer sk-first']);
 });
 
+test('an empty upstream balance is reported as our outage, not as a forbidden client', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', multiplier: 1 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    // Etage reports an empty account as 403 with balance wording.
+    return Response.json({ error: { message: 'Insufficient account balance. Please top up.' } }, { status: 403 });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.data.error.type, 'api_error');
+  assert.doesNotMatch(JSON.stringify(response.data), /balance|top up/i);
+});
+
 test('the stream path also rotates a key that answers with an error status', async (t) => {
   fallbackFixture(t);
   process.env.ETAGE_API_KEY = 'sk-first,sk-second';

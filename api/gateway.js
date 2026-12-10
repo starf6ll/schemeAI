@@ -389,7 +389,10 @@ function sendUpstreamError(res, status, payload) {
     : kind === 'client' ? 'invalid_request_error'
       : kind === 'model' ? 'not_found_error'
         : 'api_error';
-  return sendJson(res, publicStatus(status), { error: { message: ERROR_TEXT[kind], type } });
+  // An empty upstream balance is our outage, not the buyer's mistake: upstream
+  // reports it as 403, but a client that is not at fault must see 503.
+  const code = kind === 'balance' ? 503 : publicStatus(status);
+  return sendJson(res, code, { error: { message: ERROR_TEXT[kind], type } });
 }
 
 function sanitizedEvent(event) {
