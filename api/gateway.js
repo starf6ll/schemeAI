@@ -1735,7 +1735,10 @@ async function handler(req, res) {
     if (!adminRequestAllowed(req)) return adminForbidden(res, 'Admin health checks are forbidden.');
     try {
       const url = new URL(req.url || '/', `https://${req.headers.host || 'localhost'}`);
-      const health = await checkUpstream({ force: url.searchParams.get('force') === '1' });
+      const health = await checkUpstream({
+        force: url.searchParams.get('force') === '1',
+        model: url.searchParams.get('model') || '',
+      });
       if (!health) return sendJson(res, 503, { error: { message: 'The health probe needs Redis to be configured.', type: 'configuration_error' } });
       return sendJson(res, 200, { ok: true, health });
     } catch (error) {
