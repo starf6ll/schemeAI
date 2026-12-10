@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
 import { test } from 'node:test';
 import gateway, { fallbackModelsFor, impersonationPrompt, upstreamUrl, UNCENSORED_ROUTES } from '../api/gateway.js';
-import { blockApiKey, estimateTokens, getChargeRate, setChargeRate, unblockApiKey } from '../lib/auth.js';
+import { blockApiKey, estimateTokens, getCacheMultiplier, getChargeRate, setCacheMultiplier, setChargeRate, unblockApiKey } from '../lib/auth.js';
 import { getModels, groupRank, isListedModel, snapshotModels } from '../lib/catalog.js';
 import { scrubGateText } from '../lib/confirm-gate.js';
 import { resetUpstreamKeys } from '../lib/upstream-keys.js';
@@ -539,6 +539,7 @@ function redisMock(catalog, capture) {
       }
       if (verb !== 'get') throw Error(`Unexpected Redis command ${verb}`);
       if (command[1] === 'config:charge-rate') return { result: capture.rate === undefined ? null : String(capture.rate) };
+      if (command[1] === 'config:cache-multiplier') return { result: capture.cache === undefined ? null : String(capture.cache) };
       if (command[1] === 'catalog:models') return { result: JSON.stringify(catalog) };
       if (command[1] === 'key:sk-Fixture') return { result: JSON.stringify({ status: 'active' }) };
       if (command[1] === 'balance:sk-Fixture') return { result: '1000000' };
@@ -898,6 +899,106 @@ test('the global charge rate is applied when billing', async (t) => {
 
   assert.equal(response.statusCode, 200);
   assert.equal(capture.history.tokens, 560);
+});
+
+test('the cache multiplier defaults to 0.2 and can be changed', async (t) => {
+  fallbackFixture(t);
+  let stored = null;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(new URL(url).hostname, 'redis.example');
+    const body = JSON.parse(init.body);
+    function answer(command) {
+      const verb = command[0].toLowerCase();
+      if (verb === 'get' && command[1] === 'config:cache-multiplier') return { result: stored };
+      if (verb === 'set' && command[1] === 'config:cache-multiplier') { stored = String(command[2]); return { result: 'OK' }; }
+      throw Error(`Unexpected Redis command ${verb} ${command[1]}`);
+    }
+    return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+  });
+
+  assert.equal(await getCacheMultiplier(), 0.2);
+  assert.equal(await setCacheMultiplier(0.15), 0.15);
+  assert.equal(await getCacheMultiplier(), 0.15);
+  await assert.rejects(() => setCacheMultiplier(1.5));
+});
+
+test('cached input is billed at the cache multiplier instead of the full price', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'gpt-6-luna', name: 'GPT 6 Luna', multiplier: 1 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return Response.json({
+      id: 'chatcmpl-cache', model: 'gpt-6-luna',
+      choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: 10000, completion_tokens: 100, total_tokens: 10100,
+        prompt_tokens_details: { cached_tokens: 8000 },
+      },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'gpt-6-luna', messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(response.statusCode, 200);
+  // 2 000 fresh + 8 000 × 0.2 + 100 output = 3 700 tokens, ×50 = 185 000.
+  assert.equal(response.headers['x-freezerai-charged-tokens'], '185000');
+  assert.equal(capture.history.tokens, 185000);
+});
+
+test('Anthropic cache reads get the cache price and cache writes are billed in full', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return Response.json({
+      id: 'msg_cache', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5',
+      content: [{ type: 'text', text: 'OK' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 100, cache_creation_input_tokens: 1000, cache_read_input_tokens: 9000, output_tokens: 50 },
+    });
+  });
+
+  const response = await request('/v1/messages', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'claude-sonnet-5-5', max_tokens: 20, messages: [{ role: 'user', content: 'ok' }] });
+
+  assert.equal(response.statusCode, 200);
+  // Input is 10 100: 1 100 fresh (100 + 1 000 written) and 9 000 cached.
+  // 1 100 + 9 000 × 0.2 + 50 output = 2 950 tokens, ×50 ×3 = 442 500.
+  assert.equal(response.headers['x-freezerai-charged-tokens'], '442500');
+});
+
+test('Anthropic streaming keeps cache usage from message_start when billing', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  const events = [
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":100,"cache_creation_input_tokens":0,"cache_read_input_tokens":9000,"output_tokens":0}}}\n\n',
+    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}\n\n',
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ].map((chunk) => new TextEncoder().encode(chunk));
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    return new Response(ReadableStream.from(events), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res } = await streamingRequest('/v1/messages', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, {
+    model: 'claude-sonnet-5-5', max_tokens: 20, stream: true,
+    messages: [{ role: 'user', content: 'ok' }],
+  });
+
+  assert.equal(res.statusCode, 200);
+  // 100 fresh + 9 000 × 0.2 + 20 output = 1 920 tokens, ×50 ×3 = 288 000.
+  assert.equal(capture.history.tokens, 288000);
 });
 
 test('blocking a key disables dashboard and API access until it is unblocked', async (t) => {

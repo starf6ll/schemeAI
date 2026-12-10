@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { getModels, findModel } from '../lib/catalog.js';
-import { MAX_KEY_MILLIONS, MIN_KEY_MILLIONS, blockApiKey, chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getUsageHistory, millionsToTokens, normalizeMillions, unblockApiKey } from '../lib/auth.js';
+import { MAX_KEY_MILLIONS, MIN_KEY_MILLIONS, blockApiKey, chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getCacheMultiplier, getUsageHistory, millionsToTokens, normalizeMillions, unblockApiKey } from '../lib/auth.js';
 import { applyGate, confirmationSuffix, ensureConfirmation, GateScrubber, orderGate, scrubGateText } from '../lib/confirm-gate.js';
 import { acknowledgeNotice, getNotices, normalizeOrderId, removeNoticesByOrder, setNotice } from '../lib/notices.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
@@ -566,12 +566,35 @@ async function accountFor(req, res, { requireBalance = false } = {}) {
   }
 }
 
+// Providers count cache differently. OpenAI puts cached input inside prompt_tokens
+// and reports the cached subset; Anthropic keeps cache reads and writes out of
+// input_tokens and reports them separately. Both collapse into one shape: fresh
+// input billed in full, cached input billed at the cache multiplier, output in full.
+function tokenCount(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : 0;
+}
+
 function normalizeUsage(usage) {
   if (!usage) return null;
-  const input = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
-  const output = Number(usage.completion_tokens ?? usage.output_tokens ?? 0);
-  const total = Number(usage.total_tokens ?? input + output);
-  return { input_tokens: input, output_tokens: output, total_tokens: total };
+  const openAICached = tokenCount(usage.prompt_tokens_details?.cached_tokens)
+    + tokenCount(usage.input_tokens_details?.cached_tokens);
+  const cacheRead = tokenCount(usage.cache_read_input_tokens);
+  const cacheWrite = tokenCount(usage.cache_creation_input_tokens);
+  const rawInput = tokenCount(usage.prompt_tokens ?? usage.input_tokens);
+  const input = rawInput + cacheRead + cacheWrite;
+  const output = tokenCount(usage.completion_tokens ?? usage.output_tokens);
+  // `cached_input_tokens` is this module's own field, set when a streamed usage
+  // object is normalized again before billing.
+  const cached = Math.min(input, openAICached + cacheRead + tokenCount(usage.cached_input_tokens));
+  const total = Math.max(tokenCount(usage.total_tokens), input + output);
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    total_tokens: total,
+    fresh_input_tokens: input - cached,
+    cached_input_tokens: cached,
+  };
 }
 
 function usageFromEvent(event) {
@@ -583,13 +606,21 @@ function usageFromEvent(event) {
 }
 
 // Anthropic streams report input tokens in message_start and output tokens in
-// message_delta, so usage has to be accumulated instead of replaced.
+// message_delta, so usage has to be accumulated instead of replaced. Cache fields
+// arrive once, in message_start, and must survive the later output-only events.
 function mergeUsage(current, next) {
   if (!next) return current;
   if (!current) return next;
   const input = Math.max(current.input_tokens || 0, next.input_tokens || 0);
   const output = Math.max(current.output_tokens || 0, next.output_tokens || 0);
-  return { input_tokens: input, output_tokens: output, total_tokens: input + output };
+  const cached = Math.min(input, Math.max(current.cached_input_tokens || 0, next.cached_input_tokens || 0));
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    total_tokens: input + output,
+    cached_input_tokens: cached,
+    fresh_input_tokens: input - cached,
+  };
 }
 
 function textFromMessages(messages) {
@@ -637,7 +668,14 @@ async function bill(apiKey, body, usage, multiplier, outputText = '', unbilledPr
   const known = normalizeUsage(usage);
   const estimated = estimateTokens(`${promptText(body)} ${outputText}`);
   const total = Math.max(1, (known?.total_tokens || estimated) - Math.max(0, unbilledPromptTokens));
-  const result = await chargeUsage(apiKey, total, multiplier, body?.model);
+  // Cached input costs a tenth of fresh input upstream, so it is billed at a
+  // fraction of the model price instead of the full one. The buyer pays less, the
+  // gateway still covers the cache read, and a long agent context stops eating the
+  // whole balance. Everything else keeps the normal price.
+  const cacheMultiplier = known?.cached_input_tokens ? await getCacheMultiplier() : 0;
+  const cached = Math.min(known?.cached_input_tokens || 0, total);
+  const chargeable = Math.max(1, Math.ceil(total - cached + cached * cacheMultiplier));
+  const result = await chargeUsage(apiKey, chargeable, multiplier, body?.model);
   const finalUsage = known || { input_tokens: estimateTokens(promptText(body)), output_tokens: estimateTokens(outputText), total_tokens: total };
   // Statistics are best effort: a logging failure must never turn a paid answer
   // into an error, so recordRequest swallows Redis problems on its own.
