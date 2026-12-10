@@ -1762,6 +1762,8 @@ async function handler(req, res) {
           ok: response.ok && !payload?.error,
           content: typeof text === 'string' ? text.slice(0, 160) : '',
           error: response.ok && !payload?.error ? '' : upstreamText(payload).slice(0, 240),
+          url: upstreamUrl('/chat/completions'),
+          sent: fallback.body,
         });
       }
       return sendJson(res, 200, { ok: true, model, attempts });
