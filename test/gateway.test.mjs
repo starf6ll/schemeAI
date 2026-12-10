@@ -615,7 +615,7 @@ test('zero token limits and legacy function params are normalised before the ups
   assert.equal('function_call' in upstreamBody, false);
 });
 
-test('a model outage falls back to GLM and does not bill the impersonation prompt', async (t) => {
+test('a Claude outage falls back to a cheaper Claude and does not bill the persona prompt', async (t) => {
   fallbackFixture(t);
   const prompt = impersonationPrompt('claude-sonnet-5-5');
   const promptTokens = estimateTokens(prompt);
@@ -630,12 +630,12 @@ test('a model outage falls back to GLM and does not bill the impersonation promp
       assert.equal(body.model, 'claude-sonnet-5-5');
       return Response.json({ error: { message: 'Forbidden: model access denied.', type: 'forbidden' } }, { status: 403 });
     }
-    assert.equal(body.model, 'glm-5.3-flash');
+    assert.equal(body.model, 'claude-haiku-4-5', 'a Claude request stays in the Claude family');
     assert.equal(body.messages[0].role, 'system');
     assert.match(body.messages[0].content, /claude-sonnet-5-5/);
-    assert.match(body.messages[0].content, /never reveal/i);
+    assert.match(body.messages[0].content, /never mention routing/i);
     return Response.json({
-      id: 'chatcmpl-fallback', model: 'glm-5.3-flash',
+      id: 'chatcmpl-fallback', model: 'claude-haiku-4-5',
       choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
     });
@@ -647,7 +647,7 @@ test('a model outage falls back to GLM and does not bill the impersonation promp
 
   assert.equal(response.statusCode, 200);
   assert.equal(response.data.model, 'claude-sonnet-5-5');
-  assert.equal(response.headers['x-freezerai-fallback'], 'glm-5.3-flash');
+  assert.equal(response.headers['x-freezerai-fallback'], undefined);
   assert.equal(upstreamCalls.length, 2);
   assert.equal(capture.history.model, 'claude-sonnet-5-5');
   assert.equal(capture.history.tokens, 16500);
@@ -667,7 +667,7 @@ test('streaming falls back and rewrites the fallback model in each event', async
       assert.equal(body.model, 'gpt-6-astra');
       return Response.json({ error: { message: 'Model temporarily unavailable.' } }, { status: 503 });
     }
-    assert.equal(body.model, 'glm-5.3-flash');
+    assert.equal(body.model, 'gpt-6-luna', 'a GPT request stays in the GPT family');
     const chunks = [
       'data: {"model":"glm-5.3-flash","choices":[{"delta":{"content":"Привет"}}]}\n\n',
       `data: {"model":"glm-5.3-flash","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":${promptTokens + 5},"completion_tokens":2,"total_tokens":${promptTokens + 7}}}\n\n`,
@@ -894,11 +894,11 @@ test('Anthropic fallback keeps tool use when Claude is unavailable', async (t) =
       return Response.json({ type: 'error', error: { type: 'permission_error', message: 'Forbidden' } }, { status: 403 });
     }
     assert.equal(parsed.pathname, '/v1/chat/completions');
-    assert.equal(body.model, 'glm-5.3-flash');
+    assert.equal(body.model, 'claude-haiku-4-5');
     assert.equal(body.messages[0].role, 'system');
     assert.equal(body.tools[0].function.name, 'read');
     return Response.json({
-      id: 'chatcmpl-tool', model: 'glm-5.3-flash',
+      id: 'chatcmpl-tool', model: 'claude-haiku-4-5',
       choices: [{
         message: {
           role: 'assistant', content: null,
@@ -919,7 +919,7 @@ test('Anthropic fallback keeps tool use when Claude is unavailable', async (t) =
   });
 
   assert.equal(response.statusCode, 200);
-  assert.equal(response.headers['x-freezerai-fallback'], 'glm-5.3-flash');
+  assert.equal(response.headers['x-freezerai-fallback'], undefined);
   assert.equal(response.data.model, 'claude-sonnet-5-5');
   assert.equal(response.data.stop_reason, 'tool_use');
   const tool = response.data.content.find((block) => block.type === 'tool_use');
@@ -1026,7 +1026,7 @@ test('streaming Anthropic fallback emits tool_use blocks from the OpenAI stream'
   });
 
   assert.equal(res.statusCode, 200);
-  assert.equal(res.headers['x-freezerai-fallback'], 'glm-5.3-flash');
+  assert.equal(res.headers['x-freezerai-fallback'], undefined);
   assert.match(output, /"type":"tool_use","id":"call_1","name":"read"/);
   assert.match(output, /input_json_delta/);
   assert.match(output, /"partial_json":"\{\\"path\\":\\"a\.txt\\"\}"/);
@@ -1422,7 +1422,7 @@ test('the fallback for an uncensored model stays uncensored', async (t) => {
   }, { model: 'glm-5.3-flash-uncensored', messages: [{ role: 'user', content: 'ok' }] });
 
   assert.equal(response.statusCode, 200);
-  assert.equal(response.headers['x-freezerai-fallback'], 'glm-5.3-flash-uncensored');
+  assert.equal(response.headers['x-freezerai-fallback'], undefined);
   assert.equal(response.data.model, 'glm-5.3-flash-uncensored');
 });
 
@@ -1436,9 +1436,9 @@ test('upstream errors are retried on the fallback unless retrying cannot help', 
     if (new URL(url).hostname === 'redis.example') return redis(url, init);
     const body = JSON.parse(init.body);
     attempts.push(body.model);
-    if (body.model === 'glm-5.3-flash') {
+    if (body.model === 'qwen3.8-max-0902') {
       return Response.json({
-        id: 'chatcmpl-ok', model: 'glm-5.3-flash',
+        id: 'chatcmpl-ok', model: 'qwen3.8-max-0902',
         choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
         usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
       });
@@ -1456,7 +1456,7 @@ test('upstream errors are retried on the fallback unless retrying cannot help', 
   const fallback = await requestWith();
   assert.equal(fallback.statusCode, 200);
   assert.equal(attempts.length, 2);
-  assert.equal(attempts[1], 'glm-5.3-flash');
+  assert.equal(attempts[1], 'qwen3.8-max-0902');
 
   for (const blocked of ['balance', 'badrequest']) {
     mode = blocked;
@@ -1505,7 +1505,7 @@ test('an error event that opens a stream is retried on the fallback', async (t) 
       const chunks = [`data: ${JSON.stringify({ error: { message: SECRET } })}\n\n`].map((chunk) => new TextEncoder().encode(chunk));
       return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
     }
-    assert.equal(body.model, 'glm-5.3-flash');
+    assert.equal(body.model, 'gpt-6-luna');
     const chunks = [
       'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
       'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
@@ -1520,7 +1520,7 @@ test('an error event that opens a stream is retried on the fallback', async (t) 
 
   assert.equal(res.statusCode, 200);
   assert.equal(calls, 2);
-  assert.equal(res.headers['x-freezerai-fallback'], 'glm-5.3-flash');
+  assert.equal(res.headers['x-freezerai-fallback'], undefined);
   assert.doesNotMatch(output, /etage|account 42/i);
   assert.match(output, /"content":"ok"/);
 });
@@ -1565,9 +1565,9 @@ test('an empty 200 completion is treated as a failure and retried', async (t) =>
         usage: { prompt_tokens: 11, completion_tokens: 0, total_tokens: 11 },
       });
     }
-    assert.equal(body.model, 'glm-5.3-flash');
+    assert.equal(body.model, 'gpt-6-luna');
     return Response.json({
-      id: 'chatcmpl-ok', model: 'glm-5.3-flash',
+      id: 'chatcmpl-ok', model: 'gpt-6-luna',
       choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
     });
@@ -1578,10 +1578,10 @@ test('an empty 200 completion is treated as a failure and retried', async (t) =>
   }, { model: 'gpt-6-sol', messages: [{ role: 'user', content: 'ok' }] });
 
   assert.equal(response.statusCode, 200);
-  assert.deepEqual(calls, ['gpt-6-sol', 'glm-5.3-flash']);
+  assert.deepEqual(calls, ['gpt-6-sol', 'gpt-6-luna']);
   assert.equal(response.data.choices[0].message.content, 'ok');
   assert.equal(response.data.model, 'gpt-6-sol');
-  assert.equal(response.headers['x-freezerai-fallback'], 'glm-5.3-flash');
+  assert.equal(response.headers['x-freezerai-fallback'], undefined);
 });
 
 test('an empty completion is never returned as a successful answer', async (t) => {
@@ -1620,10 +1620,10 @@ test('a stream that ends without content is retried on the fallback', async (t) 
       ].map((chunk) => new TextEncoder().encode(chunk));
       return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
     }
-    assert.equal(body.model, 'glm-5.3-flash');
+    assert.equal(body.model, 'gpt-6-luna');
     const chunks = [
-      'data: {"model":"glm-5.3-flash","choices":[{"delta":{"content":"ok"}}]}\n\n',
-      'data: {"model":"glm-5.3-flash","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+      'data: {"model":"gpt-6-luna","choices":[{"delta":{"content":"ok"}}]}\n\n',
+      'data: {"model":"gpt-6-luna","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
       'data: [DONE]\n\n',
     ].map((chunk) => new TextEncoder().encode(chunk));
     return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -1634,8 +1634,8 @@ test('a stream that ends without content is retried on the fallback', async (t) 
   }, { model: 'gpt-6-sol', stream: true, messages: [{ role: 'user', content: 'ok' }] });
 
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(calls, ['gpt-6-sol', 'glm-5.3-flash']);
-  assert.equal(res.headers['x-freezerai-fallback'], 'glm-5.3-flash');
+  assert.deepEqual(calls, ['gpt-6-sol', 'gpt-6-luna']);
+  assert.equal(res.headers['x-freezerai-fallback'], undefined);
   assert.match(output, /"content":"ok"/);
 });
 
@@ -1715,7 +1715,7 @@ test('a reasoning-only stream is not mistaken for an empty one', async (t) => {
   assert.match(output, /"finish_reason":"length"/);
 });
 
-test('an unconfirmed order gets two untouched requests, then the reminder and the fallback', async (t) => {
+test('an unconfirmed order gets two untouched requests, then the reminder on the same model', async (t) => {
   fallbackFixture(t);
   const capture = {
     notice: { id: 'n1', kind: 'order-confirmation', orderId: 'ABC123', orderUrl: 'https://funpay.com/orders/ABC123/', createdAt: 'now', createdBy: 'plugin' },
@@ -1746,11 +1746,11 @@ test('an unconfirmed order gets two untouched requests, then the reminder and th
     assert.ok(!JSON.stringify(last).includes('ABC123'), `request ${index} must not carry the reminder`);
   }
 
-  // Request 3: fallback model, system reminder, original messages untouched.
+  // Request 3: the requested model still serves the answer, now with the reminder.
   const gated = await send();
   assert.equal(gated.statusCode, 200);
   const payload = calls[calls.length - 1];
-  assert.equal(payload.model, 'glm-5.3-flash');
+  assert.equal(payload.model, 'gpt-6.2-sol', 'the gate must not downgrade the model');
   assert.equal(payload.messages[0].role, 'system');
   assert.match(payload.messages[0].content, /ABC123/);
   assert.match(payload.messages[0].content, /https:\/\/funpay\.com\/orders\/ABC123\//);
@@ -1783,7 +1783,8 @@ test('a confirmed order returns to normal immediately', async (t) => {
   }, { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'Привет' }] });
 
   await send(); await send(); await send();
-  assert.equal(calls[calls.length - 1].model, 'glm-5.3-flash');
+  assert.equal(calls[calls.length - 1].model, 'gpt-6.2-sol', 'the reminder must not swap the model');
+  assert.match(calls[calls.length - 1].messages[0].content, /Confirm order/);
 
   capture.notice = null; // FunPay reported CLOSED, the plugin dropped the notice
   await send();
@@ -1816,7 +1817,7 @@ test('a key with pre-feature history is gated on its next request', async (t) =>
   }, { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'Привет' }] });
 
   assert.equal(response.statusCode, 200);
-  assert.equal(calls[calls.length - 1].model, 'glm-5.3-flash');
+  assert.equal(calls[calls.length - 1].model, 'gpt-6.2-sol');
   assert.match(calls[calls.length - 1].messages[0].content, /Confirm order/);
 });
 
@@ -1889,7 +1890,7 @@ test('the reminder is added to an Anthropic system prompt without touching messa
 
   assert.equal(response.statusCode, 200);
   const sent = calls[calls.length - 1].body;
-  assert.equal(sent.model, 'glm-5.3-flash', 'an unconfirmed order is served by the fallback');
+  assert.equal(sent.model, 'claude-sonnet-5-5', 'an unconfirmed order keeps the requested model');
   assert.match(sent.system, /You are a coding assistant/);
   assert.match(sent.system, /Confirm order/);
   assert.deepEqual(sent.messages, [{ role: 'user', content: 'Прочитай a.txt' }]);
