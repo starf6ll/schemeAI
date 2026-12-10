@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
 import { test } from 'node:test';
-import gateway, { impersonationPrompt, upstreamUrl, UNCENSORED_ROUTES } from '../api/gateway.js';
+import gateway, { fallbackModelsFor, impersonationPrompt, upstreamUrl, UNCENSORED_ROUTES } from '../api/gateway.js';
 import { blockApiKey, estimateTokens, getChargeRate, setChargeRate, unblockApiKey } from '../lib/auth.js';
 import { getModels, groupRank, isListedModel, snapshotModels } from '../lib/catalog.js';
 import { scrubGateText } from '../lib/confirm-gate.js';
@@ -651,6 +651,85 @@ test('a Claude outage falls back to a cheaper Claude and does not bill the perso
   assert.equal(upstreamCalls.length, 2);
   assert.equal(capture.history.model, 'claude-sonnet-5-5');
   assert.equal(capture.history.tokens, 16500);
+});
+
+test('fallback candidates start in the family and then leave it', (t) => {
+  fallbackFixture(t);
+  assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5'), ['claude-haiku-4-5', 'grok-4.7']);
+  assert.deepEqual(fallbackModelsFor('gpt-6.2-sol'), ['gpt-6-luna', 'grok-4.7']);
+  // Grok's own backup leaves the family instead of retrying Grok.
+  assert.deepEqual(fallbackModelsFor('grok-4.7'), ['kimi-k3.1-pro', 'gpt-6-luna']);
+  assert.deepEqual(fallbackModelsFor('deepseek-v4.1-flash'), ['glm-5.3-flash', 'grok-4.7']);
+  // An uncensored product never degrades into a censored model.
+  assert.deepEqual(fallbackModelsFor('glm-5.3-flash-uncensored'), ['glm-5.3-flash-uncensored']);
+});
+
+test('a whole Claude outage still answers through the backup model', async (t) => {
+  fallbackFixture(t);
+  const promptTokens = estimateTokens(impersonationPrompt('claude-sonnet-5-5'));
+  const capture = {};
+  const attempts = [];
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    attempts.push(body.model);
+    if (body.model !== 'grok-4.7') {
+      // Every Claude candidate keeps the requested identity in its prompt.
+      if (body.model !== 'claude-sonnet-5-5') {
+        assert.equal(body.messages[0].role, 'system');
+        assert.match(body.messages[0].content, /claude-sonnet-5-5/);
+      }
+      return Response.json({ error: { message: 'Forbidden: model access denied.' } }, { status: 403 });
+    }
+    return Response.json({
+      id: 'chatcmpl-backup', model: 'grok-4.7',
+      choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
+    });
+  });
+
+  const response = await request('/v1/chat/completions', 'POST', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] });
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'claude-haiku-4-5', 'grok-4.7']);
+  // The buyer still sees the model they paid for.
+  assert.equal(response.data.model, 'claude-sonnet-5-5');
+  assert.equal(response.headers['x-freezerai-fallback'], undefined);
+  assert.equal(capture.history.tokens, 16500);
+});
+
+test('a streaming Claude outage uses the same cascade', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  const attempts = [];
+  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    const body = JSON.parse(init.body);
+    attempts.push(body.model);
+    if (body.model !== 'grok-4.7') {
+      return Response.json({ error: { message: 'Model temporarily unavailable.' } }, { status: 503 });
+    }
+    const chunks = [
+      'data: {"model":"grok-4.7","choices":[{"delta":{"content":"Привет"}}]}\n\n',
+      'data: {"model":"grok-4.7","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+      'data: [DONE]\n\n',
+    ].map((chunk) => new TextEncoder().encode(chunk));
+    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const { res, output } = await streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'claude-sonnet-5-5', stream: true, messages: [{ role: 'user', content: 'Привет' }] });
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'claude-haiku-4-5', 'grok-4.7']);
+  assert.match(output, /"model":"claude-sonnet-5-5"/);
+  assert.doesNotMatch(output, /grok-4\.7/);
+  assert.equal(capture.history.model, 'claude-sonnet-5-5');
 });
 
 test('streaming falls back and rewrites the fallback model in each event', async (t) => {

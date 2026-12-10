@@ -197,17 +197,40 @@ const FAMILY_FALLBACK = {
   deepseek: LEGACY_FALLBACK,
 };
 
-// An uncensored request must not silently degrade into a censored model: the
-// fallback stays in the uncensored family.
-export function fallbackModelFor(requestedModel) {
+// A family can be down as a whole (every Claude model refused at once). The second
+// tier leaves the family so the buyer still gets an answer instead of a 503, while
+// the persona prompt keeps the voice of the model they asked for.
+const FAMILY_BACKUP = {
+  claude: 'grok-4.7',
+  gpt: 'grok-4.7',
+  grok: 'gpt-6-luna',
+  kimi: 'grok-4.7',
+  qwen: 'grok-4.7',
+  minimax: 'grok-4.7',
+  glm: 'grok-4.7',
+  deepseek: 'grok-4.7',
+};
+
+// Returns every model worth trying, best first. An uncensored request stays
+// uncensored: downgrading it to a censored model would silently change the product.
+export function fallbackModelsFor(requestedModel) {
   if (typeof requestedModel === 'string' && /uncensored/i.test(requestedModel)) {
-    return 'glm-5.3-flash-uncensored';
+    return ['glm-5.3-flash-uncensored'];
   }
   const family = modelFamily(requestedModel);
-  const candidate = FAMILY_FALLBACK[family];
-  if (candidate && candidate !== requestedModel) return candidate;
-  const fallback = fallbackModel();
-  return fallback === requestedModel ? 'glm-5.3-flash' : fallback;
+  const candidates = [];
+  const add = (model) => {
+    if (model && model !== requestedModel && !candidates.includes(model)) candidates.push(model);
+  };
+  add(FAMILY_FALLBACK[family]);
+  add(fallbackModel());
+  add(FAMILY_BACKUP[family]);
+  if (!candidates.length) candidates.push('glm-5.3-flash');
+  return candidates;
+}
+
+export function fallbackModelFor(requestedModel) {
+  return fallbackModelsFor(requestedModel)[0];
 }
 
 // Some catalog models are served by a cheaper upstream model without changing the
@@ -254,16 +277,68 @@ function routeBody(body) {
 // tests that only need the instruction text.
 export { impersonationPrompt };
 
-function fallbackRequest(path, body, requestedModel) {
+function fallbackRequest(path, body, requestedModel, model = null) {
   const target = requestedModel || body.model;
   const prompt = fallbackPrompt(target);
-  const next = { ...body, model: fallbackModelFor(target) };
+  const next = { ...body, model: model || fallbackModelFor(target) };
   if (String(path).endsWith('/responses')) {
     next.instructions = [prompt, typeof body.instructions === 'string' ? body.instructions : ''].filter(Boolean).join('\n\n');
   } else {
     next.messages = [{ role: 'system', content: prompt }, ...(Array.isArray(body.messages) ? body.messages : [])];
   }
   return { body: next, unbilledPromptTokens: estimateTokens(prompt) };
+}
+
+// Tries each fallback candidate in order and returns the first usable answer. A
+// failure that another model cannot fix (empty balance, broken client request)
+// stops the chain immediately instead of spending three upstream calls.
+async function fetchFallback(path, body, requestedModel, normalize = (payload) => payload) {
+  let lastStatus = 502;
+  let lastPayload = null;
+  let answer = null;
+  let fallback = null;
+  for (const model of fallbackModelsFor(requestedModel)) {
+    fallback = fallbackRequest(path, body, requestedModel, model);
+    const retry = await fetchUpstream(path, fallback.body);
+    const payload = normalize(errorPayload(await retry.text()));
+    if (retry.ok && !payload?.error && !isEmptyCompletion(payload)) {
+      answer = { retry, payload, fallback };
+      break;
+    }
+    lastStatus = retry.ok ? 502 : retry.status;
+    lastPayload = payload;
+    if (!retry.ok && !isModelFailure(retry.status, payload)) break;
+  }
+  return { ...(answer || {}), lastStatus, lastPayload };
+}
+
+// Streaming versions need the same cascade, but a 200 is not enough: the stream has
+// to produce real output. Each candidate is fetched and probed, and the first one
+// with content wins. The probe rewinds the stream, so the client loses nothing.
+async function fetchFallbackStream(path, body, requestedModel) {
+  let lastStatus = 502;
+  let lastPayload = null;
+  let answer = null;
+  let fallback = null;
+  for (const model of fallbackModelsFor(requestedModel)) {
+    fallback = fallbackRequest(path, body, requestedModel, model);
+    const retry = await fetchUpstream(path, fallback.body);
+    if (!retry.ok || !retry.body) {
+      lastStatus = retry.ok ? 502 : retry.status;
+      lastPayload = errorPayload(await retry.text());
+      if (!retry.ok && !isModelFailure(retry.status, lastPayload)) break;
+      continue;
+    }
+    const probe = await probeStream(retry);
+    if (probe.errorEvent || !probe.hasContent) {
+      lastStatus = 502;
+      lastPayload = probe.errorEvent || { error: { message: ERROR_TEXT.unavailable } };
+      continue;
+    }
+    answer = { retry: { ...retry, body: probe.body }, peeked: probe, fallback };
+    break;
+  }
+  return { ...(answer || {}), lastStatus, lastPayload };
 }
 
 function errorPayload(raw) {
@@ -854,17 +929,18 @@ async function proxyStandard(req, res, path, body, apiKey, gate = null) {
   const embeddedFailure = upstream.ok && payload?.error && isModelFailure(503, payload);
   const emptySuccess = upstream.ok && !payload?.error && isEmptyCompletion(payload);
   if ((!upstream.ok && isModelFailure(upstream.status, payload)) || embeddedFailure || emptySuccess) {
-    fallback = fallbackRequest(path, applyGateToOpenAI(body, gate), body.model || model.id);
-    const retry = await fetchUpstream(path, fallback.body);
-    const retryPayload = normalizeCompletion(errorPayload(await retry.text()), body.model);
-    // An empty retry is still better than nothing: send our own error rather than
-    // an empty 200 the client would treat as a successful answer.
-    if (retry.ok && isEmptyCompletion(retryPayload)) {
-      return sendJson(res, 502, { error: { message: ERROR_TEXT.unavailable, type: 'api_error' } }, fallbackHeaders());
-    }
-    if (!retry.ok || retryPayload?.error) return sendUpstreamError(res, retry.ok ? 502 : retry.status, retryPayload);
-    upstream = retry;
-    payload = retryPayload;
+    const answer = await fetchFallback(
+      path,
+      applyGateToOpenAI(body, gate),
+      body.model || model.id,
+      (raw) => normalizeCompletion(raw, body.model),
+    );
+    // Every candidate failed: a failed answer is better than an empty 200 the
+    // client would treat as a success.
+    if (!answer.retry) return sendUpstreamError(res, answer.lastStatus, answer.lastPayload);
+    fallback = answer.fallback;
+    upstream = answer.retry;
+    payload = answer.payload;
   }
   if (!upstream.ok) return sendUpstreamError(res, upstream.status, payload);
   // A model may answer with a Responses object; convert it so `choices` exists.
@@ -974,31 +1050,29 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
   let upstream = await fetchUpstream(path, body, gate);
   let fallback = null;
   let peeked = null;
+  let ready = false;
+  let failurePayload = null;
   if (upstream.ok && upstream.body) {
     peeked = await probeStream(upstream);
-    if (peeked.errorEvent || !peeked.hasContent) {
-      // An inline error or a stream that ends without any content is a failure.
-      upstream = { ok: false, status: 502, body: null, headers: upstream.headers };
-      fallback = fallbackRequest(path, applyGateToOpenAI(body, gate), body.model);
-      const retry = await fetchUpstream(path, fallback.body);
-      if (!retry.ok || !retry.body) return sendUpstreamError(res, retry.status, errorPayload(await retry.text()));
-      const retryProbe = await probeStream(retry);
-      if (retryProbe.errorEvent || !retryProbe.hasContent) {
-        return sendJson(res, 502, { error: { message: ERROR_TEXT.unavailable, type: 'api_error' } }, fallbackHeaders());
-      }
-      upstream = retry;
-      peeked = retryProbe;
-    }
+    ready = !peeked.errorEvent && peeked.hasContent;
+    failurePayload = peeked.errorEvent || { error: { message: 'The service is temporarily unavailable.' } };
+  } else {
+    // An upstream error carries its reason in the body; a generic payload keeps
+    // the errorKind and isModelFailure checks from reading a client dump.
+    failurePayload = { error: { message: 'The service is temporarily unavailable.' } };
   }
-  if (!upstream.ok || !upstream.body) {
-    const payload = peeked?.errorEvent || { error: { message: 'The service is temporarily unavailable.' } };
-    const status = upstream.status;
-    if (!isModelFailure(status, payload)) return sendUpstreamError(res, status, payload);
-    fallback = fallbackRequest(path, applyGateToOpenAI(body, gate), body.model);
-    const retry = await fetchUpstream(path, fallback.body);
-    if (!retry.ok || !retry.body) return sendUpstreamError(res, retry.status, errorPayload(await retry.text()));
-    upstream = retry;
-    peeked = null;
+  if (!ready) {
+    // An inline error, a stream that ends without content, or a hard failure: try
+    // the same cascade as the non-streaming path. Only a failure no other model can
+    // fix (empty balance, broken request) skips the retries.
+    if (!upstream.ok && !isModelFailure(upstream.status, failurePayload)) {
+      return sendUpstreamError(res, upstream.status, failurePayload);
+    }
+    const answer = await fetchFallbackStream(path, applyGateToOpenAI(body, gate), body.model);
+    if (!answer.retry) return sendUpstreamError(res, answer.lastStatus, answer.lastPayload);
+    fallback = answer.fallback;
+    upstream = answer.retry;
+    peeked = answer.peeked;
   }
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
@@ -1199,19 +1273,16 @@ async function finishAnthropic(res, body, payload, apiKey, model, fallback, gate
 
 async function proxyAnthropicFallback(req, res, body, apiKey, model, gate = null) {
   const openAIRequest = anthropicToOpenAI(applyGate(body, '/messages', gate?.prompt));
-  const fallback = fallbackRequest('/chat/completions', openAIRequest, body.model);
-  const retry = await fetchUpstream('/chat/completions', fallback.body);
-  const payload = errorPayload(await retry.text());
-  if (!retry.ok) return anthropicError(res, retry.status, payload);
-  return finishAnthropic(res, openAIRequest, openAIToAnthropic(payload, body.model), apiKey, model, fallback, gate);
+  const answer = await fetchFallback('/chat/completions', openAIRequest, body.model);
+  if (!answer.retry) return anthropicError(res, answer.lastStatus, answer.lastPayload);
+  return finishAnthropic(res, openAIRequest, openAIToAnthropic(answer.payload, body.model), apiKey, model, answer.fallback, gate);
 }
 
 async function proxyAnthropicFallbackStream(req, res, body, apiKey, model, gate = null) {
   const openAIRequest = anthropicToOpenAI(applyGate(body, '/messages', gate?.prompt));
-  const fallback = fallbackRequest('/chat/completions', openAIRequest, body.model);
-  const retry = await fetchUpstream('/chat/completions', fallback.body);
-  if (!retry.ok || !retry.body) return anthropicError(res, retry.status, errorPayload(await retry.text()));
-  return streamAnthropicFromOpenAI(res, openAIRequest, retry, apiKey, model, fallback, gate);
+  const answer = await fetchFallbackStream('/chat/completions', openAIRequest, body.model);
+  if (!answer.retry) return anthropicError(res, answer.lastStatus, answer.lastPayload);
+  return streamAnthropicFromOpenAI(res, openAIRequest, answer.retry, apiKey, model, answer.fallback, gate);
 }
 
 // If the upstream rejects the native Messages endpoint itself (not the model), fall
