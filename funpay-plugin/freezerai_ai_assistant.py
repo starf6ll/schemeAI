@@ -156,6 +156,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "defaultProfileId": "api",
     "lots": {},
     "unmappedLotsEnabled": True,
+    "replyOnlyToOwnLots": True,
     "replyToImages": True,
     "notifyTelegram": False,
     "notifyOnOperator": True,
@@ -361,6 +362,9 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
         "unmappedLotsEnabled",
     ):
         config[key] = bool(config.get(key))
+    # Missing in older config files must default to the safe value: answer only
+    # in chats that belong to one of our lots or sales.
+    config["replyOnlyToOwnLots"] = bool(config.get("replyOnlyToOwnLots", True))
 
     profiles: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -602,9 +606,10 @@ def match_lot(title: str, lots: list[dict[str, Any]]) -> dict[str, Any] | None:
 def _lot_from_viewing(link: str, text: str, lots: list[dict[str, Any]]) -> dict[str, Any] | None:
     match = re.search(r"offer\?id=(\d+)", link or "")
     if match:
-        found = next((item for item in lots if str(item.get("id")) == match.group(1)), None)
-        if found is not None:
-            return found
+        # A link always names an exact lot. If it is not ours, do not fall back
+        # to the title: a competitor may sell a lot with the same wording, and
+        # matching it would make the assistant answer in someone else's chat.
+        return next((item for item in lots if str(item.get("id")) == match.group(1)), None)
     return match_lot(text or "", lots)
 
 
@@ -619,8 +624,8 @@ def _lot_for_chat(c: Cardinal, chat_id: Any, chat_name: str = "",
     lot = None
     if order:
         lot = match_lot(order.get("title") or "", lots)
-    if lot is None and chat_name:
-        lot = match_lot(chat_name, lots)
+    # `chat_name` is the counterpart's nickname, not a lot title. Matching it
+    # against our lots caused false positives in competitors' chats.
     if lot is None and lots and buyer_id:
         # "Покупатель смотрит" is the most reliable hint for pre-sale chats.
         try:
@@ -648,6 +653,17 @@ def _lot_for_chat(c: Cardinal, chat_id: Any, chat_name: str = "",
     with _lock:
         _chat_lot_cache[key] = lot
     return lot
+
+
+def _skip_unowned_chat(lot: dict[str, Any] | None, own_sale: bool,
+                       config: dict[str, Any] | None = None) -> bool:
+    """True when the chat has no link to our lots or sales.
+
+    A purchase chat (we are the buyer) has no own sale and no own lot, so the
+    assistant must not answer there even if unknown lots are otherwise allowed.
+    """
+    settings = config if config is not None else _config
+    return bool(settings.get("replyOnlyToOwnLots", True)) and lot is None and not own_sale
 
 
 def _lot_enabled(lot: dict[str, Any] | None) -> bool:
@@ -1145,6 +1161,16 @@ def _handle_job_locked(c: Cardinal, job: dict[str, Any]) -> None:
         return
 
     lot = _lot_for_chat(c, chat_id, job.get("chatName") or "", job.get("interlocutorId"))
+    with _lock:
+        own_sale = str(chat_id) in _orders_cache
+    # Never answer in a chat where the account is the buyer. A purchase chat has
+    # no entry in our sales cache and its lot is not one of ours, so it must be
+    # skipped even when ``unmappedLotsEnabled`` allows unknown lots.
+    if _skip_unowned_chat(lot, own_sale, config):
+        logger.info("%s Чат %s не относится к нашим лотам, ИИ пропускает.",
+                    LOGGER_PREFIX, chat_id)
+        _stat("skipped")
+        return
     if not _lot_enabled(lot):
         _stat("skipped")
         return
@@ -1287,6 +1313,10 @@ def ai_message_handler(c: Cardinal, e: Any, *args: Any) -> None:
     if getattr(message, "by_bot", False):
         return
     if getattr(message, "by_vertex", False):
+        return
+    # Order system messages carry the direction explicitly. When we are the
+    # buyer, the counterpart is another seller and the assistant must stay out.
+    if getattr(message, "i_am_buyer", False):
         return
     author_id = getattr(message, "author_id", None)
     account_id = getattr(getattr(c, "account", None), "id", None)

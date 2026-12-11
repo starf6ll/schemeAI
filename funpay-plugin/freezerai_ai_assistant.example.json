@@ -29,6 +29,7 @@
   "defaultProfileId": "api",
   "lots": {},
   "unmappedLotsEnabled": true,
+  "replyOnlyToOwnLots": true,
   "replyToImages": true,
   "notifyTelegram": false,
   "notifyOnOperator": true,

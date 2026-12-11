@@ -235,11 +235,38 @@ class LotMatchingTests(unittest.TestCase):
         self.assertEqual(lot["id"], "84201001")
         self.assertIsNone(ai._lot_from_viewing("", "домашнее задание", LOTS))
 
+    def test_foreign_lot_link_is_not_matched_by_similar_title(self):
+        # We are the buyer: the chat points at another seller's lot with the
+        # same wording. The exact ID is foreign, so it must not match ours.
+        lot = ai._lot_from_viewing(
+            "https://funpay.com/lots/offer?id=99999999",
+            "FreezerAI API GPT-6.2 Astra 5M токенов",
+            LOTS,
+        )
+        self.assertIsNone(lot)
+
     def test_enabled_flag_defaults_and_overrides(self):
         ai._config = make_config(lots={"84201002": {"enabled": False, "profileId": "api"}})
         self.assertTrue(ai._lot_enabled(LOTS[0]))
         self.assertFalse(ai._lot_enabled(LOTS[1]))
         self.assertTrue(ai._lot_enabled(None))
+
+
+class PurchaseChatTests(unittest.TestCase):
+    def test_unknown_chat_is_skipped_by_default(self):
+        config = make_config()
+        self.assertTrue(config["replyOnlyToOwnLots"])
+        self.assertTrue(ai._skip_unowned_chat(None, False, config))
+
+    def test_own_sale_is_allowed_even_without_a_matched_lot(self):
+        self.assertFalse(ai._skip_unowned_chat(None, True, make_config()))
+
+    def test_mapped_lot_is_allowed(self):
+        self.assertFalse(ai._skip_unowned_chat(LOTS[0], False, make_config()))
+
+    def test_guard_can_be_disabled(self):
+        config = make_config(replyOnlyToOwnLots=False)
+        self.assertFalse(ai._skip_unowned_chat(None, False, config))
 
 
 class PanelTests(unittest.TestCase):
