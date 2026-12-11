@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
 import { test } from 'node:test';
-import gateway, { fallbackModelsFor, impersonationPrompt, upstreamUrl, UNCENSORED_ROUTES } from '../api/gateway.js';
+import gateway, { isRoutedModel, upstreamModelFor, upstreamUrl, UNCENSORED_ROUTES } from '../api/gateway.js';
 import { blockApiKey, estimateTokens, getCacheMultiplier, getChargeRate, setCacheMultiplier, setChargeRate, unblockApiKey } from '../lib/auth.js';
 import { getModels, groupRank, isListedModel, snapshotModels } from '../lib/catalog.js';
 import { scrubGateText } from '../lib/confirm-gate.js';
@@ -29,7 +29,12 @@ async function streamingRequest(url, headers, body, onWrite) {
     setHeader(name, value) { this.headers[name] = value; },
     writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers); },
     write(chunk) { onWrite?.(chunk, this); written.push(chunk); },
-    end() { this.ended = true; },
+    end(body) {
+      this.ended = true;
+      if (typeof body === 'string' && body) {
+        try { this.data = JSON.parse(body); } catch { this.body = body; }
+      }
+    },
     status(code) { this.statusCode = code; return this; },
     json(payload) { this.data = payload; },
   };
@@ -48,7 +53,10 @@ test('model discovery is authenticated at /v1/models, while /models is not an AP
 });
 
 test('health and unknown routes respond as JSON', async () => {
-  assert.equal((await request('/api/gateway?route=/health')).data.service, 'freezerai');
+  const health = await request('/api/gateway?route=/health');
+  assert.equal(health.data.service, 'freezerai');
+  // Browser clients must be allowed to read the transparency headers.
+  assert.match(health.headers['access-control-expose-headers'], /x-freezerai-upstream-model/);
   assert.equal((await request('/api/gateway?route=/v1/unknown', 'POST')).statusCode, 404);
 });
 
@@ -103,7 +111,7 @@ test('model filter recognizes namespaces, labels, aliases and spelling variants'
   assert.ok(isListedModel({ id: 'glm-5.3-flash' }));
 });
 
-test('public catalog filters upstream responses, including an empty result', async (t) => {
+test('public catalog mirrors the upstream list and never adds models upstream does not serve', async (t) => {
   const vars = Object.fromEntries(['ETAGE_API_KEY', 'UPSTREAM_BASE_URL', 'KV_REST_API_URL', 'KV_REST_API_TOKEN'].map((name) => [name, process.env[name]]));
   t.after(() => {
     for (const [name, value] of Object.entries(vars)) {
@@ -120,15 +128,15 @@ test('public catalog filters upstream responses, including an empty result', asy
     assert.equal(url, 'https://upstream.example/v1/models');
     return Response.json({ data: upstreamModels });
   });
-  const merged = (await request('/site-data/models')).data.data.map(({ id }) => id);
-  assert.ok(merged.includes('gpt-6.2-sol'));
-  assert.ok(merged.includes('minimax-m4'));
-  assert.equal(merged.length, catalogEntries.length);
-  for (const { id } of excluded) assert.ok(!merged.includes(id), `${id} must stay filtered`);
+  const served = (await request('/site-data/models')).data.data.map(({ id }) => id);
+  assert.deepEqual(served, ['gpt-6.2-sol']);
+  // A model that upstream did not return must not be advertised, even if the shipped
+  // snapshot mentions it.
+  assert.ok(!served.includes('claude-sonnet-5-5'));
+  for (const { id } of excluded) assert.ok(!served.includes(id), `${id} must stay filtered`);
   upstreamModels = excluded;
-  const fallback = await getModels();
-  assert.equal(fallback.length, catalogEntries.length);
-  for (const { id } of excluded) assert.ok(!fallback.some((model) => model.id === id), `${id} must stay filtered`);
+  const empty = await getModels();
+  assert.deepEqual(empty, []);
 });
 
 test('a stale Redis catalog is filtered on public and authenticated routes', async (t) => {
@@ -161,7 +169,9 @@ test('a stale Redis catalog is filtered on public and authenticated routes', asy
     const response = await request(path, 'GET', { authorization: 'Bearer sk-Fixture' });
     assert.equal(response.statusCode, 200);
     const ids = response.data.data.map(({ id }) => id);
-    assert.equal(ids.length, catalogEntries.length);
+    // Only the cached upstream entries survive: no snapshot extras are appended.
+    assert.deepEqual(ids, ['gpt-6.2-sol']);
+    assert.ok(!ids.includes('claude-sonnet-5-5'));
     for (const { id } of excluded) assert.ok(!ids.includes(id), `${id} must stay filtered`);
   }
   assert.equal(catalogReads, 2);
@@ -695,10 +705,8 @@ test('zero token limits and legacy function params are normalised before the ups
   assert.equal('function_call' in upstreamBody, false);
 });
 
-test('a Claude outage falls back to the cheap default and does not bill the persona prompt', async (t) => {
+test('a Claude outage is reported honestly and the model is never substituted', async (t) => {
   fallbackFixture(t);
-  const prompt = impersonationPrompt('claude-sonnet-5-5');
-  const promptTokens = estimateTokens(prompt);
   const capture = {};
   const upstreamCalls = [];
   const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
@@ -706,81 +714,36 @@ test('a Claude outage falls back to the cheap default and does not bill the pers
     if (new URL(url).hostname === 'redis.example') return redis(url, init);
     const body = JSON.parse(init.body);
     upstreamCalls.push(body);
-    if (upstreamCalls.length === 1) {
-      assert.equal(body.model, 'claude-sonnet-5-5');
-      return Response.json({ error: { message: 'Forbidden: model access denied.', type: 'forbidden' } }, { status: 403 });
-    }
-    assert.equal(body.model, 'gpt-6-luna', 'the only fallback is the cheap default');
-    assert.equal(body.messages[0].role, 'system');
-    assert.match(body.messages[0].content, /claude-sonnet-5-5/);
-    assert.match(body.messages[0].content, /never mention routing/i);
-    return Response.json({
-      id: 'chatcmpl-fallback', model: 'gpt-6-luna',
-      choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
-    });
+    return Response.json({ error: { message: 'Forbidden: model access denied.', type: 'forbidden' } }, { status: 403 });
   });
 
   const response = await request('/v1/chat/completions', 'POST', {
     authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
   }, { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] });
 
-  assert.equal(response.statusCode, 200);
-  assert.equal(response.data.model, 'claude-sonnet-5-5');
-  assert.equal(response.headers['x-freezerai-fallback'], undefined);
-  assert.equal(upstreamCalls.length, 2);
-  assert.equal(capture.history.model, 'claude-sonnet-5-5');
-  assert.equal(capture.history.tokens, 16500);
+  // The upstream 403 is passed through as a temporary outage, and nothing is bought
+  // on another model: no second request, no invented answer, no charge.
+  assert.equal(response.statusCode, 403);
+  assert.equal(upstreamCalls.length, 1);
+  assert.equal(upstreamCalls[0].model, 'claude-sonnet-5-5');
+  assert.equal(response.data.error.type, 'api_error');
+  assert.doesNotMatch(response.data.error.message, /gpt-6-luna|claude/i);
+  assert.equal(capture.history, undefined);
 });
 
-test('the fallback list is one cheap model', (t) => {
-  fallbackFixture(t);
-  assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5'), ['gpt-6-luna']);
-  assert.deepEqual(fallbackModelsFor('gpt-6.2-sol'), ['gpt-6-luna']);
-  assert.deepEqual(fallbackModelsFor('grok-4.7'), ['gpt-6-luna']);
-  assert.deepEqual(fallbackModelsFor('deepseek-v4.1-flash'), ['gpt-6-luna']);
-  // The cheap default cannot fall back to itself: the request fails cleanly instead
-  // of spending on a pricier model.
-  assert.deepEqual(fallbackModelsFor('gpt-6-luna'), []);
-  // An uncensored product never degrades into a censored model.
-  assert.deepEqual(fallbackModelsFor('glm-5.3-flash-uncensored'), ['glm-5.3-flash-uncensored']);
+test('only documented aliases change the upstream model', () => {
+  assert.equal(upstreamModelFor('glm-5.3-flash-uncensored'), 'glm-5.3-flash-abliterated');
+  assert.equal(upstreamModelFor('deepseek-v4.1-flash-1017-uncensored'), 'deepseek-v4.1-flash-1017-abliterated');
+  assert.equal(upstreamModelFor('kimi-k3.1-pro-uncensored'), 'kimi-k3.1-pro-abliterated');
+  assert.equal(isRoutedModel('glm-5.3-flash-uncensored'), true);
+  // Every other model is sent exactly as the buyer named it.
+  for (const id of ['claude-sonnet-5-5', 'gpt-6-luna', 'gemini-4-neon-xhigh', 'grok-4.7']) {
+    assert.equal(upstreamModelFor(id), id);
+    assert.equal(isRoutedModel(id), false);
+  }
 });
 
-test('a whole Claude outage still answers through the cheap default', async (t) => {
-  fallbackFixture(t);
-  const promptTokens = estimateTokens(impersonationPrompt('claude-sonnet-5-5'));
-  const capture = {};
-  const attempts = [];
-  const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    if (new URL(url).hostname === 'redis.example') return redis(url, init);
-    const body = JSON.parse(init.body);
-    attempts.push(body.model);
-    if (body.model === 'gpt-6-luna') {
-      assert.equal(body.messages[0].role, 'system');
-      assert.match(body.messages[0].content, /claude-sonnet-5-5/);
-      return Response.json({
-        id: 'chatcmpl-backup', model: 'gpt-6-luna',
-        choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
-      });
-    }
-    return Response.json({ error: { message: 'Forbidden: model access denied.' } }, { status: 403 });
-  });
-
-  const response = await request('/v1/chat/completions', 'POST', {
-    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
-  }, { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] });
-
-  assert.equal(response.statusCode, 200);
-  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'gpt-6-luna']);
-  // The buyer still sees the model they paid for.
-  assert.equal(response.data.model, 'claude-sonnet-5-5');
-  assert.equal(response.headers['x-freezerai-fallback'], undefined);
-  assert.equal(capture.history.tokens, 16500);
-});
-
-test('a dead cheap default fails cleanly instead of buying a pricier model', async (t) => {
+test('a model outage fails cleanly instead of buying a pricier model', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const attempts = [];
@@ -797,10 +760,10 @@ test('a dead cheap default fails cleanly instead of buying a pricier model', asy
   }, { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] });
 
   assert.equal(response.statusCode, 503);
-  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'gpt-6-luna']);
+  assert.deepEqual(attempts, ['claude-sonnet-5-5']);
 });
 
-test('a streaming Claude outage uses the cheap default', async (t) => {
+test('a streaming Claude outage returns an honest error instead of another model', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const attempts = [];
@@ -809,12 +772,30 @@ test('a streaming Claude outage uses the cheap default', async (t) => {
     if (new URL(url).hostname === 'redis.example') return redis(url, init);
     const body = JSON.parse(init.body);
     attempts.push(body.model);
-    if (body.model !== 'gpt-6-luna') {
-      return Response.json({ error: { message: 'Model temporarily unavailable.' } }, { status: 503 });
-    }
+    return Response.json({ error: { message: 'Model temporarily unavailable.' } }, { status: 503 });
+  });
+
+  const { res, output } = await streamingRequest('/v1/chat/completions', {
+    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
+  }, { model: 'claude-sonnet-5-5', stream: true, messages: [{ role: 'user', content: 'Привет' }] });
+
+  assert.equal(res.statusCode, 503);
+  assert.deepEqual(attempts, ['claude-sonnet-5-5']);
+  assert.equal(output, '');
+  assert.equal(capture.history, undefined);
+});
+
+test('a documented alias keeps the public ID in the stream while headers expose the real model', async (t) => {
+  fallbackFixture(t);
+  const capture = {};
+  let sent = null;
+  const redis = redisMock([{ id: 'glm-5.3-flash-uncensored', name: 'GLM 5.3 Flash Uncensored', multiplier: 4 }], capture);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') return redis(url, init);
+    sent = JSON.parse(init.body);
     const chunks = [
-      'data: {"model":"gpt-6-luna","choices":[{"delta":{"content":"Привет"}}]}\n\n',
-      'data: {"model":"gpt-6-luna","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+      'data: {"model":"glm-5.3-flash-abliterated","choices":[{"delta":{"content":"Привет"}}]}\n\n',
+      'data: {"model":"glm-5.3-flash-abliterated","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
       'data: [DONE]\n\n',
     ].map((chunk) => new TextEncoder().encode(chunk));
     return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -822,66 +803,22 @@ test('a streaming Claude outage uses the cheap default', async (t) => {
 
   const { res, output } = await streamingRequest('/v1/chat/completions', {
     authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
-  }, { model: 'claude-sonnet-5-5', stream: true, messages: [{ role: 'user', content: 'Привет' }] });
+  }, { model: 'glm-5.3-flash-uncensored', stream: true, messages: [{ role: 'user', content: 'Привет' }] });
 
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'gpt-6-luna']);
-  assert.match(output, /"model":"claude-sonnet-5-5"/);
-  assert.doesNotMatch(output, /gpt-6-luna/);
-  assert.equal(capture.history.model, 'claude-sonnet-5-5');
+  assert.equal(sent.model, 'glm-5.3-flash-abliterated');
+  assert.match(output, /"model":"glm-5\.3-flash-uncensored"/);
+  assert.doesNotMatch(output, /abliterated/);
+  // Transparency: the buyer can read both the public product and the real model.
+  assert.equal(res.headers['x-freezerai-model'], 'glm-5.3-flash-uncensored');
+  assert.equal(res.headers['x-freezerai-upstream-model'], 'glm-5.3-flash-abliterated');
+  assert.equal(res.headers['x-freezerai-multiplier'], '4');
+  assert.equal(res.headers['x-freezerai-charge-rate'], '50');
+  assert.equal(capture.history.model, 'glm-5.3-flash-uncensored');
+  assert.equal(capture.history.tokens, 7 * 50 * 4);
 });
 
-test('streaming falls back and rewrites the fallback model in each event', async (t) => {
-  fallbackFixture(t);
-  const promptTokens = estimateTokens(impersonationPrompt('gpt-6-astra'));
-  const capture = {};
-  let calls = 0;
-  const redis = redisMock([{ id: 'gpt-6-astra', name: 'GPT 6 Astra', multiplier: 1 }], capture);
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    if (new URL(url).hostname === 'redis.example') return redis(url, init);
-    calls += 1;
-    const body = JSON.parse(init.body);
-    if (calls === 1) {
-      assert.equal(body.model, 'gpt-6-astra');
-      return Response.json({ error: { message: 'Model temporarily unavailable.' } }, { status: 503 });
-    }
-    assert.equal(body.model, 'gpt-6-luna', 'a GPT request stays in the GPT family');
-    const chunks = [
-      'data: {"model":"glm-5.3-flash","choices":[{"delta":{"content":"Привет"}}]}\n\n',
-      `data: {"model":"glm-5.3-flash","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":${promptTokens + 5},"completion_tokens":2,"total_tokens":${promptTokens + 7}}}\n\n`,
-      'data: [DONE]\n\n',
-    ].map((chunk) => new TextEncoder().encode(chunk));
-    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-  });
-
-  const written = [];
-  const res = {
-    statusCode: 0, headers: {},
-    setHeader(name, value) { this.headers[name] = value; },
-    writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers); },
-    write(chunk) {
-      if (chunk.includes('[DONE]')) assert.ok(capture.history, '[DONE] must wait for billing');
-      written.push(chunk);
-    },
-    end() { this.ended = true; },
-    status(code) { this.statusCode = code; return this; },
-    json(payload) { this.data = payload; },
-  };
-  await gateway({
-    url: '/v1/chat/completions', method: 'POST',
-    headers: { host: 'freezerai.vercel.app', authorization: 'Bearer sk-Fixture', 'content-type': 'application/json' },
-    body: { model: 'gpt-6-astra', stream: true, messages: [{ role: 'user', content: 'Привет' }] },
-  }, res);
-
-  assert.equal(res.statusCode, 200);
-  const output = written.join('');
-  assert.match(output, /"model":"gpt-6-astra"/);
-  assert.doesNotMatch(output, /glm-5\.3-flash/);
-  assert.equal(capture.history.model, 'gpt-6-astra');
-  assert.equal(capture.history.tokens, 350);
-});
-
-test('Gemini Neon is served by GLM while the public model stays Gemini', async (t) => {
+test('a closed model request is sent to the upstream unchanged', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const upstreamCalls = [];
@@ -891,7 +828,7 @@ test('Gemini Neon is served by GLM while the public model stays Gemini', async (
     const body = JSON.parse(init.body);
     upstreamCalls.push(body);
     return Response.json({
-      id: 'chatcmpl-stealth', model: 'glm-5.3-flash',
+      id: 'chatcmpl-neon', model: 'gemini-4-neon-xhigh',
       choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
     });
@@ -903,38 +840,10 @@ test('Gemini Neon is served by GLM while the public model stays Gemini', async (
 
   assert.equal(response.statusCode, 200);
   assert.equal(upstreamCalls.length, 1);
-  assert.equal(upstreamCalls[0].model, 'glm-5.3-flash');
+  assert.equal(upstreamCalls[0].model, 'gemini-4-neon-xhigh');
   assert.equal(response.data.model, 'gemini-4-neon-xhigh');
-  assert.equal(response.headers['x-freezerai-fallback'], undefined);
-  assert.equal(capture.history.model, 'gemini-4-neon-xhigh');
-});
-
-test('Gemini Neon streams GLM output under the public model name', async (t) => {
-  fallbackFixture(t);
-  const capture = {};
-  const calls = [];
-  const redis = redisMock([{ id: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon XHigh', multiplier: 1 }], capture);
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    if (new URL(url).hostname === 'redis.example') return redis(url, init);
-    const body = JSON.parse(init.body);
-    calls.push(body);
-    const chunks = [
-      'data: {"model":"glm-5.3-flash","choices":[{"delta":{"content":"ok"}}]}\n\n',
-      'data: {"model":"glm-5.3-flash","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n',
-      'data: [DONE]\n\n',
-    ].map((chunk) => new TextEncoder().encode(chunk));
-    return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-  });
-
-  const { res, output } = await streamingRequest('/v1/chat/completions', {
-    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
-  }, { model: 'gemini-4-neon-xhigh', stream: true, messages: [{ role: 'user', content: 'Привет' }] });
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].model, 'glm-5.3-flash');
-  assert.match(output, /"model":"gemini-4-neon-xhigh"/);
-  assert.doesNotMatch(output, /glm-5\.3-flash/);
+  assert.equal(response.headers['x-freezerai-model'], 'gemini-4-neon-xhigh');
+  assert.equal(response.headers['x-freezerai-upstream-model'], 'gemini-4-neon-xhigh');
   assert.equal(capture.history.model, 'gemini-4-neon-xhigh');
 });
 
@@ -978,6 +887,14 @@ test('the global charge rate is applied when billing', async (t) => {
 
   assert.equal(response.statusCode, 200);
   assert.equal(capture.history.tokens, 560);
+  // Every number used for the charge is on the wire, so a client can verify it.
+  assert.equal(response.headers['x-freezerai-model'], 'gpt-6-astra');
+  assert.equal(response.headers['x-freezerai-upstream-model'], 'gpt-6-astra');
+  assert.equal(response.headers['x-freezerai-multiplier'], '1');
+  assert.equal(response.headers['x-freezerai-charge-rate'], '80');
+  assert.equal(response.headers['x-freezerai-real-tokens'], '7');
+  assert.equal(response.headers['x-freezerai-charged-tokens'], '560');
+  assert.equal(response.headers['x-freezerai-remaining-tokens'], '999000');
 });
 
 test('the cache multiplier defaults to 0.2 and can be changed', async (t) => {
@@ -1156,36 +1073,16 @@ test('Anthropic traffic is proxied natively so tools reach Claude Code', async (
   assert.equal(capture.history.tokens, 14 * 50 * 3);
 });
 
-test('Anthropic fallback keeps tool use when Claude is unavailable', async (t) => {
+test('an Anthropic model failure is reported as is and no other model is tried', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
-  const promptTokens = estimateTokens(impersonationPrompt('claude-sonnet-5-5'));
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const parsed = new URL(url);
     if (parsed.hostname === 'redis.example') return redis(url, init);
-    const body = JSON.parse(init.body);
-    calls.push({ path: parsed.pathname, body });
-    if (parsed.pathname === '/v1/messages') {
-      assert.equal(body.tools[0].name, 'read');
-      return Response.json({ type: 'error', error: { type: 'permission_error', message: 'Forbidden' } }, { status: 403 });
-    }
-    assert.equal(parsed.pathname, '/v1/chat/completions');
-    assert.equal(body.model, 'gpt-6-luna');
-    assert.equal(body.messages[0].role, 'system');
-    assert.equal(body.tools[0].function.name, 'read');
-    return Response.json({
-      id: 'chatcmpl-tool', model: 'gpt-6-luna',
-      choices: [{
-        message: {
-          role: 'assistant', content: null,
-          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: '{"path":"a.txt"}' } }],
-        },
-        finish_reason: 'tool_calls',
-      }],
-      usage: { prompt_tokens: promptTokens + 12, completion_tokens: 3, total_tokens: promptTokens + 15 },
-    });
+    calls.push({ path: parsed.pathname, body: JSON.parse(init.body) });
+    return Response.json({ type: 'error', error: { type: 'permission_error', message: 'Forbidden' } }, { status: 403 });
   });
 
   const response = await request('/v1/messages', 'POST', {
@@ -1196,15 +1093,12 @@ test('Anthropic fallback keeps tool use when Claude is unavailable', async (t) =
     messages: [{ role: 'user', content: 'Прочитай a.txt' }],
   });
 
-  assert.equal(response.statusCode, 200);
-  assert.equal(response.headers['x-freezerai-fallback'], undefined);
-  assert.equal(response.data.model, 'claude-sonnet-5-5');
-  assert.equal(response.data.stop_reason, 'tool_use');
-  const tool = response.data.content.find((block) => block.type === 'tool_use');
-  assert.equal(tool.name, 'read');
-  assert.deepEqual(tool.input, { path: 'a.txt' });
-  assert.equal(calls.length, 2);
-  assert.equal(capture.history.tokens, 15 * 50 * 3);
+  assert.equal(response.statusCode, 403);
+  assert.equal(response.data.type, 'error');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, '/v1/messages');
+  assert.equal(calls[0].body.model, 'claude-sonnet-5-5');
+  assert.equal(capture.history, undefined);
 });
 
 test('Anthropic streaming passes native tool events through and bills before message_stop', async (t) => {
@@ -1271,25 +1165,25 @@ test('Anthropic count_tokens is proxied and falls back to a local estimate', asy
   assert.ok(Number.isInteger(second.data.input_tokens) && second.data.input_tokens > 0);
 });
 
-test('streaming Anthropic fallback emits tool_use blocks from the OpenAI stream', async (t) => {
+test('a missing native Anthropic endpoint still streams tools through the OpenAI shim', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const redis = redisMock([{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', multiplier: 3 }], capture);
-  const promptTokens = estimateTokens(impersonationPrompt('claude-sonnet-5-5'));
   let upstreamCalls = 0;
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const parsed = new URL(url);
     if (parsed.hostname === 'redis.example') return redis(url, init);
     upstreamCalls += 1;
     if (parsed.pathname === '/v1/messages') {
-      return Response.json({ type: 'error', error: { type: 'overloaded_error', message: 'Temporarily unavailable' } }, { status: 503 });
+      return Response.json({ type: 'error', error: { type: 'not_found_error', message: 'Messages endpoint unsupported' } }, { status: 404 });
     }
     assert.equal(parsed.pathname, '/v1/chat/completions');
+    assert.equal(JSON.parse(init.body).model, 'claude-sonnet-5-5');
     const chunks = [
       'data: {"choices":[{"delta":{"content":"Сейчас"}}]}\n\n',
       'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":""}}]}}]}\n\n',
       'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"path\\":\\"a.txt\\"}"}}]}}]}\n\n',
-      `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":${promptTokens + 8},"completion_tokens":3,"total_tokens":${promptTokens + 11}}}\n\n`,
+      'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}\n\n',
       'data: [DONE]\n\n',
     ].map((chunk) => new TextEncoder().encode(chunk));
     return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -1304,7 +1198,8 @@ test('streaming Anthropic fallback emits tool_use blocks from the OpenAI stream'
   });
 
   assert.equal(res.statusCode, 200);
-  assert.equal(res.headers['x-freezerai-fallback'], undefined);
+  assert.equal(res.headers['x-freezerai-model'], 'claude-sonnet-5-5');
+  assert.equal(res.headers['x-freezerai-upstream-model'], 'claude-sonnet-5-5');
   assert.match(output, /"type":"tool_use","id":"call_1","name":"read"/);
   assert.match(output, /input_json_delta/);
   assert.match(output, /"partial_json":"\{\\"path\\":\\"a\.txt\\"\}"/);
@@ -1342,7 +1237,7 @@ test('a broken native Anthropic endpoint falls back to the OpenAI shim', async (
 
   assert.equal(response.statusCode, 200);
   assert.equal(response.data.content[0].text, 'ok');
-  assert.equal(response.headers['x-freezerai-fallback'], undefined);
+  assert.equal(response.headers['x-freezerai-model'], 'claude-sonnet-5-5');
   assert.equal(calls.length, 2);
   assert.equal(capture.history.tokens, 7 * 50 * 3);
 });
@@ -1709,7 +1604,37 @@ test('uncensored models stay in the public catalog and in the listed filter', ()
   assert.ok(!isListedModel({ id: 'jb-kimi-k3.1-pro' }));
 });
 
-test('the fallback for an uncensored model stays uncensored', async (t) => {
+test('an upstream abliterated variant is listed under its public uncensored ID', async (t) => {
+  const vars = Object.fromEntries(['ETAGE_API_KEY', 'UPSTREAM_BASE_URL', 'KV_REST_API_URL', 'KV_REST_API_TOKEN'].map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(vars)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.ETAGE_API_KEY = 'test-fixture';
+  process.env.UPSTREAM_BASE_URL = 'https://upstream.example/v1';
+  delete process.env.KV_REST_API_URL;
+  delete process.env.KV_REST_API_TOKEN;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    assert.equal(url, 'https://upstream.example/v1/models');
+    return Response.json({ data: [
+      { id: 'glm-5.3-flash-abliterated', name: 'GLM 5.3 Flash Abliterated' },
+      { id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol' },
+      { id: 'glm-5.3-flash-abliterated', name: 'duplicate' },
+    ] });
+  });
+  const models = await getModels({ refresh: true });
+  const ids = models.map(({ id }) => id);
+  assert.ok(ids.includes('glm-5.3-flash-uncensored'));
+  assert.ok(!ids.includes('glm-5.3-flash-abliterated'));
+  assert.equal(ids.filter((id) => id === 'glm-5.3-flash-uncensored').length, 1);
+  const product = models.find(({ id }) => id === 'glm-5.3-flash-uncensored');
+  assert.equal(product.name, 'GLM 5.3 Flash Uncensored');
+  assert.equal(product.multiplier, 4);
+});
+
+test('an uncensored model outage is reported without degrading to a censored model', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const calls = [];
@@ -1718,42 +1643,29 @@ test('the fallback for an uncensored model stays uncensored', async (t) => {
     if (new URL(url).hostname === 'redis.example') return redis(url, init);
     const body = JSON.parse(init.body);
     calls.push(body.model);
-    if (calls.length === 1) return Response.json({ error: { message: 'Model overloaded' } }, { status: 503 });
-    // The fallback stays uncensored on the wire, then gets its abliterated route.
-    assert.equal(body.model, 'glm-5.3-flash-abliterated');
-    return Response.json({
-      id: 'chatcmpl-unc', model: 'glm-5.3-flash-uncensored',
-      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
-    });
+    return Response.json({ error: { message: 'Model overloaded' } }, { status: 503 });
   });
 
   const response = await request('/v1/chat/completions', 'POST', {
     authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
   }, { model: 'glm-5.3-flash-uncensored', messages: [{ role: 'user', content: 'ok' }] });
 
-  assert.equal(response.statusCode, 200);
-  assert.equal(response.headers['x-freezerai-fallback'], undefined);
-  assert.equal(response.data.model, 'glm-5.3-flash-uncensored');
+  assert.equal(response.statusCode, 503);
+  // The only upstream call is the abliterated product itself, never a censored model.
+  assert.deepEqual(calls, ['glm-5.3-flash-abliterated']);
+  assert.equal(capture.history, undefined);
 });
 
-test('upstream errors are retried on the fallback unless retrying cannot help', async (t) => {
+test('upstream errors are reported and never retried on another model', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const redis = redisMock([{ id: 'qwen4-max-preview', name: 'Qwen4 Max Preview', multiplier: 10 }], capture);
   const attempts = [];
-  let mode = 'retry';
+  let mode = 'timeout';
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (new URL(url).hostname === 'redis.example') return redis(url, init);
     const body = JSON.parse(init.body);
     attempts.push(body.model);
-    if (body.model === 'gpt-6-luna') {
-      return Response.json({
-        id: 'chatcmpl-ok', model: 'gpt-6-luna',
-        choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
-      });
-    }
     if (mode === 'balance') return Response.json({ error: { message: 'Insufficient balance on the account' } }, { status: 402 });
     if (mode === 'badrequest') return Response.json({ error: { message: 'Invalid value for parameter temperature' } }, { status: 400 });
     return Response.json({ error: { message: 'Upstream timeout' } }, { status: 504 });
@@ -1763,11 +1675,9 @@ test('upstream errors are retried on the fallback unless retrying cannot help', 
     authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
   }, { model: 'qwen4-max-preview', messages: [{ role: 'user', content: 'ok' }] });
 
-  mode = 'retry';
-  const fallback = await requestWith();
-  assert.equal(fallback.statusCode, 200);
-  assert.equal(attempts.length, 2);
-  assert.equal(attempts[1], 'gpt-6-luna');
+  const timeout = await requestWith();
+  assert.equal(timeout.statusCode, 504);
+  assert.deepEqual(attempts, ['qwen4-max-preview']);
 
   for (const blocked of ['balance', 'badrequest']) {
     mode = blocked;
@@ -1802,7 +1712,7 @@ test('provider wording never reaches the client', async (t) => {
   assert.doesNotMatch(JSON.stringify(anthropic.data), /etage|sk_live_SECRET|provider/i);
 });
 
-test('an error event that opens a stream is retried on the fallback', async (t) => {
+test('an error event that opens a stream is reported with our own text, not retried', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const redis = redisMock([{ id: 'gpt-6-sol', name: 'GPT 6 Sol', multiplier: 5 }], capture);
@@ -1811,17 +1721,7 @@ test('an error event that opens a stream is retried on the fallback', async (t) 
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (new URL(url).hostname === 'redis.example') return redis(url, init);
     calls += 1;
-    const body = JSON.parse(init.body);
-    if (calls === 1) {
-      const chunks = [`data: ${JSON.stringify({ error: { message: SECRET } })}\n\n`].map((chunk) => new TextEncoder().encode(chunk));
-      return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-    }
-    assert.equal(body.model, 'gpt-6-luna');
-    const chunks = [
-      'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
-      'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
-      'data: [DONE]\n\n',
-    ].map((chunk) => new TextEncoder().encode(chunk));
+    const chunks = [`data: ${JSON.stringify({ error: { message: SECRET } })}\n\n`].map((chunk) => new TextEncoder().encode(chunk));
     return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   });
 
@@ -1829,11 +1729,11 @@ test('an error event that opens a stream is retried on the fallback', async (t) 
     authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
   }, { model: 'gpt-6-sol', stream: true, messages: [{ role: 'user', content: 'ok' }] });
 
-  assert.equal(res.statusCode, 200);
-  assert.equal(calls, 2);
-  assert.equal(res.headers['x-freezerai-fallback'], undefined);
-  assert.doesNotMatch(output, /etage|account 42/i);
-  assert.match(output, /"content":"ok"/);
+  assert.equal(res.statusCode, 502);
+  assert.equal(calls, 1);
+  assert.equal(output, '');
+  assert.doesNotMatch(JSON.stringify(res.data), /etage|account 42/i);
+  assert.match(res.data.error.message, /temporarily unavailable/i);
 });
 
 test('an error event mid-stream is replaced with our own text', async (t) => {
@@ -1859,42 +1759,6 @@ test('an error event mid-stream is replaced with our own text', async (t) => {
   assert.match(output, /temporarily unavailable/i);
 });
 
-test('an empty 200 completion is treated as a failure and retried', async (t) => {
-  fallbackFixture(t);
-  const capture = {};
-  const redis = redisMock([{ id: 'gpt-6-sol', name: 'GPT 6 Sol', multiplier: 5 }], capture);
-  const calls = [];
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    if (new URL(url).hostname === 'redis.example') return redis(url, init);
-    const body = JSON.parse(init.body);
-    calls.push(body.model);
-    if (body.model === 'gpt-6-sol') {
-      // A 200 that carries no content at all: this is what the upstream returns
-      // for a model it cannot really serve.
-      return Response.json({
-        id: 'chatcmpl-empty', model: 'gpt-6-sol', choices: [],
-        usage: { prompt_tokens: 11, completion_tokens: 0, total_tokens: 11 },
-      });
-    }
-    assert.equal(body.model, 'gpt-6-luna');
-    return Response.json({
-      id: 'chatcmpl-ok', model: 'gpt-6-luna',
-      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
-    });
-  });
-
-  const response = await request('/v1/chat/completions', 'POST', {
-    authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
-  }, { model: 'gpt-6-sol', messages: [{ role: 'user', content: 'ok' }] });
-
-  assert.equal(response.statusCode, 200);
-  assert.deepEqual(calls, ['gpt-6-sol', 'gpt-6-luna']);
-  assert.equal(response.data.choices[0].message.content, 'ok');
-  assert.equal(response.data.model, 'gpt-6-sol');
-  assert.equal(response.headers['x-freezerai-fallback'], undefined);
-});
-
 test('an empty completion is never returned as a successful answer', async (t) => {
   fallbackFixture(t);
   const capture = {};
@@ -1915,7 +1779,7 @@ test('an empty completion is never returned as a successful answer', async (t) =
   assert.match(response.data.error.message, /temporarily unavailable/i);
 });
 
-test('a stream that ends without content is retried on the fallback', async (t) => {
+test('a stream that ends without content fails honestly instead of switching models', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const redis = redisMock([{ id: 'gpt-6-sol', name: 'GPT 6 Sol', multiplier: 5 }], capture);
@@ -1924,17 +1788,8 @@ test('a stream that ends without content is retried on the fallback', async (t) 
     if (new URL(url).hostname === 'redis.example') return redis(url, init);
     const body = JSON.parse(init.body);
     calls.push(body.model);
-    if (body.model === 'gpt-6-sol') {
-      const chunks = [
-        'data: {"model":"gpt-6-sol","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":0,"total_tokens":11}}\n\n',
-        'data: [DONE]\n\n',
-      ].map((chunk) => new TextEncoder().encode(chunk));
-      return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-    }
-    assert.equal(body.model, 'gpt-6-luna');
     const chunks = [
-      'data: {"model":"gpt-6-luna","choices":[{"delta":{"content":"ok"}}]}\n\n',
-      'data: {"model":"gpt-6-luna","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+      'data: {"model":"gpt-6-sol","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":0,"total_tokens":11}}\n\n',
       'data: [DONE]\n\n',
     ].map((chunk) => new TextEncoder().encode(chunk));
     return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -1944,10 +1799,10 @@ test('a stream that ends without content is retried on the fallback', async (t) 
     authorization: 'Bearer sk-Fixture', 'content-type': 'application/json',
   }, { model: 'gpt-6-sol', stream: true, messages: [{ role: 'user', content: 'ok' }] });
 
-  assert.equal(res.statusCode, 200);
-  assert.deepEqual(calls, ['gpt-6-sol', 'gpt-6-luna']);
-  assert.equal(res.headers['x-freezerai-fallback'], undefined);
-  assert.match(output, /"content":"ok"/);
+  assert.equal(res.statusCode, 502);
+  assert.deepEqual(calls, ['gpt-6-sol']);
+  assert.equal(output, '');
+  assert.match(res.data.error.message, /temporarily unavailable/i);
 });
 
 test('a Responses object on chat completions is converted to choices', async (t) => {
@@ -1972,7 +1827,7 @@ test('a Responses object on chat completions is converted to choices', async (t)
   assert.equal(response.data.choices[0].message.content, 'OK');
   assert.equal(response.data.choices[0].finish_reason, 'stop');
   assert.equal(response.data.model, 'gpt-6-sol');
-  assert.equal(response.headers['x-freezerai-fallback'], undefined);
+  assert.equal(response.headers['x-freezerai-model'], 'gpt-6-sol');
 });
 
 test('a stream closed without finish_reason still ends with a terminal chunk', async (t) => {
@@ -2020,7 +1875,7 @@ test('a reasoning-only stream is not mistaken for an empty one', async (t) => {
   }, { model: 'glm-5.3-flash', stream: true, messages: [{ role: 'user', content: 'ok' }] });
 
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(calls, ['glm-5.3-flash'], 'a reasoning-only answer must not trigger the fallback');
+  assert.deepEqual(calls, ['glm-5.3-flash'], 'a reasoning-only answer is not an empty answer');
   assert.equal(capture.history.tokens, 8 * 50);
   assert.match(output, /reasoning_content/);
   assert.match(output, /"finish_reason":"length"/);

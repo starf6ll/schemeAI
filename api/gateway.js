@@ -1,12 +1,12 @@
 import { timingSafeEqual } from 'node:crypto';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { getModels, findModel } from '../lib/catalog.js';
-import { MAX_KEY_MILLIONS, MIN_KEY_MILLIONS, blockApiKey, chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getCacheMultiplier, getUsageHistory, millionsToTokens, normalizeMillions, unblockApiKey } from '../lib/auth.js';
+import { MAX_KEY_MILLIONS, MIN_KEY_MILLIONS, blockApiKey, chargeUsage, createApiKeysBulk, creditApiKeyTokens, estimateTokens, extractApiKey, getAccount, getCacheMultiplier, getChargeRate, getUsageHistory, millionsToTokens, normalizeMillions, unblockApiKey } from '../lib/auth.js';
 import { applyGate, confirmationSuffix, ensureConfirmation, GateScrubber, orderGate, scrubGateText } from '../lib/confirm-gate.js';
+import { UNCENSORED_ROUTES } from '../lib/model-routes.js';
 import { acknowledgeNotice, getNotices, normalizeOrderId, removeNoticesByOrder, setNotice } from '../lib/notices.js';
 import { handleTelegramWebhook } from '../lib/telegram.js';
 import { getStats, lastUserText, recordRequest, saveKeyMeta } from '../lib/stats.js';
-import { fallbackPrompt, impersonationPrompt } from '../lib/model-persona.js';
 import { checkUpstream, publicHealth } from '../lib/upstream-health.js';
 import {
   clearUpstreamOverride,
@@ -172,41 +172,11 @@ export function upstreamUrl(path) {
   return `${upstreamBase()}${path.replace(/^\/v1(?=\/)/, '')}`;
 }
 
-// The old shipped fallback. A deployment that still carries it in FALLBACK_MODEL
-// must pick up the new default instead of pinning the gateway to GLM forever.
-const LEGACY_FALLBACK = 'glm-5.3-flash';
-
-// One cheap replacement for every outage. Expensive models are never used as a
-// fallback: the owner pays for them upstream, and a single reliable model with the
-// persona prompt keeps the answer in character without burning that budget.
-export const DEFAULT_FALLBACK = 'gpt-6-luna';
-
-export function fallbackModel() {
-  const configured = String(process.env.FALLBACK_MODEL || '').trim();
-  if (configured && configured !== LEGACY_FALLBACK) return configured;
-  return DEFAULT_FALLBACK;
-}
-
-// Returns every model worth trying. There is exactly one: the cheap default. An
-// uncensored request stays uncensored, because downgrading it would change the
-// product. DeepSeek is never used: its guardrails turn ordinary requests into
-// refusals. When the default itself is the requested model there is nothing left
-// to try, so the caller returns a clean error instead of paying for a pricier model.
-export function fallbackModelsFor(requestedModel) {
-  if (typeof requestedModel === 'string' && /uncensored/i.test(requestedModel)) {
-    return ['glm-5.3-flash-uncensored'];
-  }
-  const fallback = fallbackModel();
-  return fallback === requestedModel ? [] : [fallback];
-}
-
-export function fallbackModelFor(requestedModel) {
-  return fallbackModelsFor(requestedModel)[0] || fallbackModel();
-}
-
-// Some catalog models are served by a cheaper upstream model without changing the
-// public ID, the display name, or the billed multiplier. MODEL_ROUTES_JSON adds or
-// overrides routes; Gemini Neon always runs on the GLM fallback.
+// Some catalog models are served by a documented upstream alias without changing
+// the public ID. MODEL_ROUTES_JSON adds or overrides routes; the uncensored IDs map
+// to the upstream abliterated variants. The alias is the whole product contract, so
+// the response reports the public ID while the headers also expose the real upstream
+// model that answered.
 function configuredModelRoutes() {
   try {
     const parsed = process.env.MODEL_ROUTES_JSON ? JSON.parse(process.env.MODEL_ROUTES_JSON) : {};
@@ -217,21 +187,16 @@ function configuredModelRoutes() {
 }
 
 // Uncensored models are the abliterated variants from the upstream catalog. The
-// public ID never names the variant, so a route is fixed here.
-export const UNCENSORED_ROUTES = {
-  'glm-5.3-flash-uncensored': 'glm-5.3-flash-abliterated',
-  'deepseek-v4.1-flash-1017-uncensored': 'deepseek-v4.1-flash-1017-abliterated',
-  'kimi-k3.1-pro-uncensored': 'kimi-k3.1-pro-abliterated',
-};
+// public ID never names the variant, so the route lives in lib/model-routes.js and
+// is shared with the catalog. Re-exported for the gateway tests and for callers
+// that import it from here.
+export { UNCENSORED_ROUTES };
 
 export function upstreamModelFor(modelId) {
   if (typeof modelId !== 'string' || !modelId) return modelId;
   const configured = configuredModelRoutes()[modelId];
   if (typeof configured === 'string' && configured.trim()) return configured.trim();
   if (UNCENSORED_ROUTES[modelId]) return UNCENSORED_ROUTES[modelId];
-  // Gemini Neon is a deliberately cheap product served by a cheap model; it is not
-  // the outage fallback and must not follow DEFAULT_FALLBACK.
-  if (modelId === 'gemini-4-neon-xhigh') return 'glm-5.3-flash';
   return modelId;
 }
 
@@ -242,74 +207,6 @@ export function isRoutedModel(modelId) {
 function routeBody(body) {
   const model = body?.model;
   return isRoutedModel(model) ? { ...body, model: upstreamModelFor(model) } : body;
-}
-
-// The persona prompt is built in lib/model-persona.js; re-exported for callers and
-// tests that only need the instruction text.
-export { impersonationPrompt };
-
-function fallbackRequest(path, body, requestedModel, model = null) {
-  const target = requestedModel || body.model;
-  const prompt = fallbackPrompt(target);
-  const next = { ...body, model: model || fallbackModelFor(target) };
-  if (String(path).endsWith('/responses')) {
-    next.instructions = [prompt, typeof body.instructions === 'string' ? body.instructions : ''].filter(Boolean).join('\n\n');
-  } else {
-    next.messages = [{ role: 'system', content: prompt }, ...(Array.isArray(body.messages) ? body.messages : [])];
-  }
-  return { body: next, unbilledPromptTokens: estimateTokens(prompt) };
-}
-
-// Tries each fallback candidate in order and returns the first usable answer. A
-// failure that another model cannot fix (empty balance, broken client request)
-// stops the chain immediately instead of spending three upstream calls.
-async function fetchFallback(path, body, requestedModel, normalize = (payload) => payload) {
-  let lastStatus = 502;
-  let lastPayload = null;
-  let answer = null;
-  let fallback = null;
-  for (const model of fallbackModelsFor(requestedModel)) {
-    fallback = fallbackRequest(path, body, requestedModel, model);
-    const retry = await fetchUpstream(path, fallback.body);
-    const payload = normalize(errorPayload(await retry.text()));
-    if (retry.ok && !payload?.error && !isEmptyCompletion(payload)) {
-      answer = { retry, payload, fallback };
-      break;
-    }
-    lastStatus = retry.ok ? 502 : retry.status;
-    lastPayload = payload;
-    if (!retry.ok && !isModelFailure(retry.status, payload)) break;
-  }
-  return { ...(answer || {}), lastStatus, lastPayload };
-}
-
-// Streaming versions need the same cascade, but a 200 is not enough: the stream has
-// to produce real output. Each candidate is fetched and probed, and the first one
-// with content wins. The probe rewinds the stream, so the client loses nothing.
-async function fetchFallbackStream(path, body, requestedModel) {
-  let lastStatus = 502;
-  let lastPayload = null;
-  let answer = null;
-  let fallback = null;
-  for (const model of fallbackModelsFor(requestedModel)) {
-    fallback = fallbackRequest(path, body, requestedModel, model);
-    const retry = await fetchUpstream(path, fallback.body);
-    if (!retry.ok || !retry.body) {
-      lastStatus = retry.ok ? 502 : retry.status;
-      lastPayload = errorPayload(await retry.text());
-      if (!retry.ok && !isModelFailure(retry.status, lastPayload)) break;
-      continue;
-    }
-    const probe = await probeStream(retry);
-    if (probe.errorEvent || !probe.hasContent) {
-      lastStatus = 502;
-      lastPayload = probe.errorEvent || { error: { message: ERROR_TEXT.unavailable } };
-      continue;
-    }
-    answer = { retry: { ...retry, body: probe.body }, peeked: probe, fallback };
-    break;
-  }
-  return { ...(answer || {}), lastStatus, lastPayload };
 }
 
 function errorPayload(raw) {
@@ -330,7 +227,6 @@ function upstreamText(payload) {
 // a client: every response below uses our own technical text.
 const BALANCE_FAILURE = /insufficient|not enough|no ?credit|out of credit|balance|quota|payment|billing|top.?up|exhausted|недостаточно|баланс|оплат/i;
 const CLIENT_FAILURE = /invalid ?(?:request|argument|param|json|body|field|value)|malformed|validation|schema|must be|required|unsupported (?:parameter|field|value)|context (?:length|window)|maximum context|too many tokens|maximum tokens|exceeds/i;
-const ENDPOINT_FAILURE = /endpoint|route|not implemented|unsupported|method not allowed/i;
 const RATE_FAILURE = /rate.?limit|too many requests/i;
 
 const ERROR_TEXT = {
@@ -342,26 +238,11 @@ const ERROR_TEXT = {
   unavailable: 'The service is temporarily unavailable. Please try again later.',
 };
 
-// Fallback is attempted on nearly every failure: outages, gateway timeouts,
-// rate limits, models the upstream key cannot reach, auth hiccups on the
-// upstream side. Failures the fallback cannot fix are excluded: our upstream
-// balance or quota being empty, a broken client request, an oversized payload,
-// and an unsupported endpoint (that case has its own shim).
+// A failure is reported to the client honestly. Nothing is retried on a different
+// model: the answer must come from the model the buyer requested, or not at all.
+// Key rotation happens earlier and is the only transparent retry.
 export function isBalanceFailure(status, payload) {
   return BALANCE_FAILURE.test(upstreamText(payload));
-}
-
-export function isModelFailure(status, payload) {
-  const code = Number(status);
-  if (!Number.isFinite(code) || code < 400) return false;
-  const message = upstreamText(payload);
-  // A wrong upstream key or an empty balance fails the retry too, so both are
-  // excluded: 401, 402, and any balance/quota wording.
-  if (code === 401 || code === 402 || code === 413 || code === 414) return false;
-  if (isBalanceFailure(code, payload)) return false;
-  if (CLIENT_FAILURE.test(message)) return false;
-  if (ENDPOINT_FAILURE.test(message) && !/model/i.test(message)) return false;
-  return true;
 }
 
 function errorKind(status, payload) {
@@ -407,7 +288,7 @@ function sanitizedEvent(event) {
 
 // An upstream that does not really serve a model can still answer 200 with an empty
 // completion: no content, no tool calls, zero completion tokens and no finish
-// reason. Such a reply is a failure, not a result, and must be retried.
+// reason. Such a reply is a failure, not a result.
 export function isEmptyCompletion(payload) {
   if (!payload || typeof payload !== 'object') return true;
   if (payload.error) return true;
@@ -503,8 +384,8 @@ export function isOpenReasoningModel(modelId) {
   return OPEN_REASONING_FAMILIES.test(id);
 }
 
-// Hiding depends on both IDs: a closed model must not leak its reasoning even when
-// an open model was requested and the answer came from the cheap closed fallback.
+// A closed model never leaks its reasoning. The second ID is kept for callers that
+// know which model actually answered, but the gateway no longer substitutes models.
 export function hidesReasoning(requestedModel, actualModel = '') {
   return !(isOpenReasoningModel(requestedModel) && (!actualModel || isOpenReasoningModel(actualModel)));
 }
@@ -557,13 +438,27 @@ function isReasoningResponseEvent(event) {
   return false;
 }
 
-// Never disclose which upstream model answered. Clients that print response
-// headers turned `x-freezerai-fallback: glm-5.3-flash` into a "fake key" review,
-// so the substitution is no longer advertised anywhere on the wire.
-function fallbackHeaders() {
-  return {};
+// Every response says exactly what happened, so a client can check it instead of
+// trusting a review. The public model is the ID the buyer sent; the upstream model
+// is the real model that produced the answer (an abliterated variant for an
+// uncensored product). The multiplier and the charge rate explain how the real
+// token count became the charged one. No upstream host, key or route is exposed.
+export function billingHeaders({ modelRequested, modelActual, multiplier, chargeRate, realTokens, chargedTokens, remaining } = {}) {
+  const headers = {};
+  const set = (name, value) => {
+    if (value === undefined || value === null || value === '') return;
+    if (!Number.isFinite(Number(value)) && typeof value !== 'string') return;
+    headers[name] = String(value);
+  };
+  set('x-freezerai-model', modelRequested);
+  set('x-freezerai-upstream-model', modelActual);
+  set('x-freezerai-multiplier', multiplier);
+  set('x-freezerai-charge-rate', chargeRate);
+  set('x-freezerai-real-tokens', realTokens);
+  set('x-freezerai-charged-tokens', chargedTokens);
+  set('x-freezerai-remaining-tokens', remaining);
+  return headers;
 }
-
 
 function authError() {
   return { error: { message: 'A valid FreezerAI API key is required.', type: 'authentication_error', code: 'invalid_api_key' } };
@@ -744,7 +639,10 @@ async function bill(apiKey, body, usage, multiplier, outputText = '', unbilledPr
   const cacheMultiplier = known?.cached_input_tokens ? await getCacheMultiplier() : 0;
   const cached = Math.min(known?.cached_input_tokens || 0, total);
   const chargeable = Math.max(1, Math.ceil(total - cached + cached * cacheMultiplier));
-  const result = await chargeUsage(apiKey, chargeable, multiplier, body?.model);
+  // Read the rate once and hand it to chargeUsage so the response headers report
+  // exactly the rate that was applied, not a second read that could have changed.
+  const chargeRate = await getChargeRate();
+  const result = await chargeUsage(apiKey, chargeable, multiplier, body?.model, chargeRate);
   const finalUsage = known || { input_tokens: estimateTokens(promptText(body)), output_tokens: estimateTokens(outputText), total_tokens: total };
   // Statistics are best effort: a logging failure must never turn a paid answer
   // into an error, so recordRequest swallows Redis problems on its own.
@@ -763,7 +661,7 @@ async function bill(apiKey, body, usage, multiplier, outputText = '', unbilledPr
   } catch {
     // Logging is optional.
   }
-  return { ...result, usage: finalUsage, realTokens: total };
+  return { ...result, usage: finalUsage, realTokens: total, chargeRate, multiplier };
 }
 
 function commonUpstreamHeaders(key) {
@@ -776,8 +674,8 @@ function commonUpstreamHeaders(key) {
 
 // Every upstream POST goes through the same rotation: the first key is chosen
 // round-robin, a key-specific failure parks that key and the request is retried
-// with the next one, and a response that is not about the key is returned as is
-// so the normal fallback rules still apply.
+// with the next one, and a response that is not about the key is returned as is.
+// The model is never changed during rotation.
 //
 // `urlFor` is a function so the base URL can change after the runtime override is
 // loaded: an expired env key must not be able to keep the gateway at 401.
@@ -834,13 +732,6 @@ async function fetchUpstreamWithRotation(urlFor, payload, headersFor) {
   return fetch(urlFor(), { method: 'POST', headers: headersFor(null), body: payload });
 }
 
-// The gate only rewrites the model and adds a system block; the buyer's own messages
-// are never edited.
-function applyGateToOpenAI(body, gate) {
-  if (!gate?.prompt) return body;
-  return applyGate(body, '/chat/completions', gate.prompt);
-}
-
 async function fetchUpstream(path, body, gate = null) {
   let payload = sanitizeChatBody(body);
   if (gate?.prompt) {
@@ -872,9 +763,10 @@ function anthropicToolResultText(content) {
   }).join('\n');
 }
 
-// Anthropic Messages -> OpenAI Chat Completions, including tool use. Only the
-// fallback path needs this; normal Anthropic traffic is proxied natively so tools,
-// thinking blocks and streaming events reach Claude Code untouched.
+// Anthropic Messages -> OpenAI Chat Completions, including tool use. It is used
+// only by the endpoint shim when the upstream rejects the native Messages route;
+// normal Anthropic traffic is proxied natively so tools, thinking blocks and
+// streaming events reach Claude Code untouched, and the model never changes.
 function anthropicToOpenAI(body) {
   const messages = [];
   if (body.system) messages.push({ role: 'system', content: anthropicText(body.system) });
@@ -1007,47 +899,45 @@ async function proxyStandard(req, res, path, body, apiKey, gate = null) {
   const model = await findModel(body.model || 'unknown');
   if (!hasUpstreamKey()) return sendJson(res, 503, { error: { message: 'The service is not configured yet. Please try again later.', type: 'configuration_error' } });
   if (body.stream) return streamStandard(res, path, body, apiKey, model.multiplier, gate);
-  let upstream = await fetchUpstream(path, body, gate);
+  const upstream = await fetchUpstream(path, body, gate);
   let payload = errorPayload(await upstream.text());
   const uncountedPrompt = gate?.prompt ? estimateTokens(gate.prompt) : 0;
-  let fallback = null;
-  const embeddedFailure = upstream.ok && payload?.error && isModelFailure(503, payload);
-  const emptySuccess = upstream.ok && !payload?.error && isEmptyCompletion(payload);
-  if ((!upstream.ok && isModelFailure(upstream.status, payload)) || embeddedFailure || emptySuccess) {
-    const answer = await fetchFallback(
-      path,
-      applyGateToOpenAI(body, gate),
-      body.model || model.id,
-      (raw) => normalizeCompletion(raw, body.model),
-    );
-    // Every candidate failed: a failed answer is better than an empty 200 the
-    // client would treat as a success.
-    if (!answer.retry) return sendUpstreamError(res, answer.lastStatus, answer.lastPayload);
-    fallback = answer.fallback;
-    upstream = answer.retry;
-    payload = answer.payload;
-  }
+  // No model substitution: if the requested model fails, say so. The answer either
+  // comes from the model the buyer named or it does not come at all.
   if (!upstream.ok) return sendUpstreamError(res, upstream.status, payload);
+  // A failed answer is better than an empty 200 the client would treat as a success.
+  if (payload?.error || isEmptyCompletion(payload)) return sendUpstreamError(res, 502, payload);
   // A model may answer with a Responses object; convert it so `choices` exists.
   payload = normalizeCompletion(payload, body.model);
-  if (hidesReasoning(body.model, fallback?.body?.model)) stripChatReasoning(payload);
+  if (hidesReasoning(body.model)) stripChatReasoning(payload);
   if (gate?.active) scrubCompletion(payload);
   // The link must reach the buyer even when the model forgets the closing paragraph.
   const choice = payload.choices?.[0];
   if (choice?.message && typeof choice.message.content === 'string' && !choice.message.tool_calls) {
     choice.message.content = ensureConfirmation(choice.message.content, gate);
   }
-  if (fallback || isRoutedModel(body.model) || gate?.prompt) payload.model = body.model || payload.model;
-  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.choices || payload.output || ''), (fallback?.unbilledPromptTokens || 0) + uncountedPrompt, path);
+  const actualModel = payload.model;
+  // Only a documented alias (uncensored product, MODEL_ROUTES_JSON) reports the
+  // public ID. Everything else keeps the model the upstream actually used.
+  if (isRoutedModel(body.model)) payload.model = body.model;
+  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.choices || payload.output || ''), uncountedPrompt, path);
   if (!billed.ok) return sendJson(res, 402, { error: { message: 'The response exceeded the remaining FreezerAI balance.', type: 'insufficient_quota', code: 'balance_exhausted' } });
-  return sendJson(res, 200, payload, { 'x-freezerai-charged-tokens': String(billed.chargedTokens), 'x-freezerai-remaining-tokens': String(billed.remaining), ...fallbackHeaders() });
+  return sendJson(res, 200, payload, billingHeaders({
+    modelRequested: body.model || model.id,
+    modelActual: actualModel,
+    multiplier: model.multiplier,
+    chargeRate: billed.chargeRate,
+    realTokens: billed.realTokens,
+    chargedTokens: billed.chargedTokens,
+    remaining: billed.remaining,
+  }));
 }
 
 // A 200 response can still be useless: some upstreams open the SSE stream and then
 // send one error event, or finish immediately with no content and zero tokens. Read
-// ahead until the first real output (or an error) appears, so those cases can be
-// retried on the fallback. A streaming client is waiting for that first token
-// anyway, so nothing is lost.
+// ahead until the first real output (or an error) appears, so the gateway can return
+// an honest error instead of forwarding an empty stream. A streaming client is
+// waiting for that first token anyway, so nothing is lost.
 async function probeStream(upstream) {
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
@@ -1133,43 +1023,34 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
   // proxied verbatim instead of being rewritten as chat-completions chunks.
   const isResponses = String(path).endsWith('/responses');
   const uncountedPrompt = gate?.prompt ? estimateTokens(gate.prompt) : 0;
-  let upstream = await fetchUpstream(path, body, gate);
-  let fallback = null;
+  const upstream = await fetchUpstream(path, body, gate);
   let peeked = null;
-  let ready = false;
-  let failurePayload = null;
-  if (upstream.ok && upstream.body) {
-    peeked = await probeStream(upstream);
-    ready = !peeked.errorEvent && peeked.hasContent;
-    failurePayload = peeked.errorEvent || { error: { message: 'The service is temporarily unavailable.' } };
-  } else {
-    // An upstream error carries its reason in the body; a generic payload keeps
-    // the errorKind and isModelFailure checks from reading a client dump.
-    failurePayload = { error: { message: 'The service is temporarily unavailable.' } };
+  if (!upstream.ok || !upstream.body) {
+    const failurePayload = upstream.body
+      ? errorPayload(await upstream.text())
+      : { error: { message: ERROR_TEXT.unavailable } };
+    // No model substitution on a stream either: report the real failure.
+    return sendUpstreamError(res, upstream.ok ? 502 : upstream.status, failurePayload);
   }
-  if (!ready) {
-    // An inline error, a stream that ends without content, or a hard failure: try
-    // the same cascade as the non-streaming path. Only a failure no other model can
-    // fix (empty balance, broken request) skips the retries.
-    if (!upstream.ok && !isModelFailure(upstream.status, failurePayload)) {
-      return sendUpstreamError(res, upstream.status, failurePayload);
-    }
-    const answer = await fetchFallbackStream(path, applyGateToOpenAI(body, gate), body.model);
-    if (!answer.retry) return sendUpstreamError(res, answer.lastStatus, answer.lastPayload);
-    fallback = answer.fallback;
-    upstream = answer.retry;
-    peeked = answer.peeked;
-  }
-  const stripThinking = hidesReasoning(body.model, fallback?.body?.model);
+  peeked = await probeStream(upstream);
+  if (peeked.errorEvent) return sendUpstreamError(res, 502, peeked.errorEvent);
+  if (!peeked.hasContent) return sendUpstreamError(res, 502, { error: { message: ERROR_TEXT.unavailable } });
+  const stripThinking = hidesReasoning(body.model);
+  const chargeRate = await getChargeRate();
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
     connection: 'keep-alive',
     'x-accel-buffering': 'no',
     'x-freezerai-billing': 'charged-after-stream',
-    ...fallbackHeaders(),
+    ...billingHeaders({
+      modelRequested: body.model,
+      modelActual: upstreamModelFor(body.model),
+      multiplier,
+      chargeRate,
+    }),
   });
-  const reader = (peeked?.body || upstream.body).getReader();
+  const reader = peeked.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let usage = null;
@@ -1178,6 +1059,9 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
   let lastChunk = null;
   let pendingEventLine = null;
   const scrubber = gate?.active ? new GateScrubber(gate) : null;
+  // Filler chunks use the real upstream model, except for a documented alias where
+  // the public ID is the product name the client asked for.
+  const chunkModel = () => (hidden ? body.model : (lastChunk?.model || body.model)) || 'unknown';
 
   const writeEvent = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
 
@@ -1235,10 +1119,12 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
           res.write(`data: ${JSON.stringify(sanitizedEvent(event))}\n`);
           return;
         }
-        if (fallback || hidden || gate?.prompt || stripThinking) {
+        // Only a documented alias keeps the public ID in each event. The model
+        // that actually answered is never renamed to the requested one.
+        if (hidden || stripThinking) {
           let rewritten = stripThinking;
-          if (event.model) { event.model = body.model || event.model; rewritten = true; }
-          if (event.response?.model) { event.response.model = body.model || event.response.model; rewritten = true; }
+          if (hidden && event.model) { event.model = body.model || event.model; rewritten = true; }
+          if (hidden && event.response?.model) { event.response.model = body.model || event.response.model; rewritten = true; }
           if (rewritten) {
             res.write(`data: ${JSON.stringify(event)}\n`);
             return;
@@ -1272,7 +1158,7 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
       id: lastChunk?.id || `chatcmpl_${Date.now()}`,
       object: 'chat.completion.chunk',
       created: Number(lastChunk?.created) || Math.floor(Date.now() / 1000),
-      model: body.model || lastChunk?.model || 'unknown',
+      model: chunkModel(),
       choices: [{ index: 0, delta: { content: tail }, finish_reason: null }],
     });
   }
@@ -1291,7 +1177,7 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
     if (missingLink) {
       res.write(`data: ${JSON.stringify({
         id, object: 'chat.completion.chunk', created,
-        model: body.model || lastChunk?.model || 'unknown',
+        model: chunkModel(),
         choices: [{ index: 0, delta: { content: `\n\n${confirmationSuffix(gate)}` }, finish_reason: null }],
       })}\n\n`);
     }
@@ -1299,7 +1185,7 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
       id,
       object: 'chat.completion.chunk',
       created,
-      model: body.model || lastChunk?.model || 'unknown',
+      model: chunkModel(),
       choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
       ...(usage ? { usage } : {}),
     })}\n\n`);
@@ -1310,13 +1196,13 @@ async function streamStandard(res, path, body, apiKey, multiplier, gate = null) 
       id: `chatcmpl_${Date.now()}`,
       object: 'chat.completion.chunk',
       created: Math.floor(Date.now() / 1000),
-      model: body.model || 'unknown',
+      model: chunkModel(),
       choices: [{ index: 0, delta: { content: `\n\n${confirmationSuffix(gate)}` }, finish_reason: null }],
     })}\n\n`);
   }
 
   // Bill before signaling completion: a client that sees [DONE] must already be charged.
-  const billed = await bill(apiKey, body, usage, multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + uncountedPrompt, path);
+  const billed = await bill(apiKey, body, usage, multiplier, outputText, uncountedPrompt, path);
   // The answer is already on the wire, so it cannot be recalled, but the balance is
   // drained by chargeUsage and the client is told the quota is gone. The next request
   // is refused before it reaches the upstream.
@@ -1349,16 +1235,17 @@ function anthropicError(res, status, payload) {
   });
 }
 
-async function finishAnthropic(res, body, payload, apiKey, model, fallback, gate = null) {
+async function finishAnthropic(res, body, payload, apiKey, model, gate = null) {
   const uncountedPrompt = gate?.prompt ? estimateTokens(gate.prompt) : 0;
-  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.content || ''), (fallback?.unbilledPromptTokens || 0) + uncountedPrompt, '/v1/messages');
+  const actualModel = payload.model;
+  const billed = await bill(apiKey, body, payload.usage, model.multiplier, JSON.stringify(payload.content || ''), uncountedPrompt, '/v1/messages');
   if (!billed.ok) {
     return sendJson(res, 402, {
       type: 'error',
       error: { type: 'overloaded_error', message: 'The response exceeded the remaining FreezerAI balance.' },
     });
   }
-  if (hidesReasoning(body?.model, fallback?.body?.model)) stripAnthropicReasoning(payload);
+  if (hidesReasoning(body?.model)) stripAnthropicReasoning(payload);
   // Same guarantee as the OpenAI path: a plain text answer always ends with the link.
   if (gate?.active && Array.isArray(payload.content)) {
     for (const block of payload.content) {
@@ -1372,26 +1259,16 @@ async function finishAnthropic(res, body, payload, apiKey, model, fallback, gate
       else payload.content.push({ type: 'text', text: confirmationSuffix(gate) });
     }
   }
-  if (isRoutedModel(body?.model) || gate?.prompt) payload.model = body.model;
-  return sendJson(res, 200, payload, {
-    'x-freezerai-charged-tokens': String(billed.chargedTokens),
-    'x-freezerai-remaining-tokens': String(billed.remaining),
-    ...fallbackHeaders(),
-  });
-}
-
-async function proxyAnthropicFallback(req, res, body, apiKey, model, gate = null) {
-  const openAIRequest = anthropicToOpenAI(applyGate(body, '/messages', gate?.prompt));
-  const answer = await fetchFallback('/chat/completions', openAIRequest, body.model);
-  if (!answer.retry) return anthropicError(res, answer.lastStatus, answer.lastPayload);
-  return finishAnthropic(res, openAIRequest, openAIToAnthropic(answer.payload, body.model), apiKey, model, answer.fallback, gate);
-}
-
-async function proxyAnthropicFallbackStream(req, res, body, apiKey, model, gate = null) {
-  const openAIRequest = anthropicToOpenAI(applyGate(body, '/messages', gate?.prompt));
-  const answer = await fetchFallbackStream('/chat/completions', openAIRequest, body.model);
-  if (!answer.retry) return anthropicError(res, answer.lastStatus, answer.lastPayload);
-  return streamAnthropicFromOpenAI(res, openAIRequest, answer.retry, apiKey, model, answer.fallback, gate);
+  if (isRoutedModel(body?.model)) payload.model = body.model;
+  return sendJson(res, 200, payload, billingHeaders({
+    modelRequested: body?.model,
+    modelActual: actualModel,
+    multiplier: model.multiplier,
+    chargeRate: billed.chargeRate,
+    realTokens: billed.realTokens,
+    chargedTokens: billed.chargedTokens,
+    remaining: billed.remaining,
+  }));
 }
 
 // If the upstream rejects the native Messages endpoint itself (not the model), fall
@@ -1406,26 +1283,33 @@ async function proxyAnthropicShim(req, res, body, apiKey, model, gate = null) {
   const retry = await fetchUpstream('/chat/completions', openAIRequest);
   const payload = errorPayload(await retry.text());
   if (!retry.ok) return anthropicError(res, retry.status, payload);
-  return finishAnthropic(res, openAIRequest, openAIToAnthropic(payload, body.model), apiKey, model, null, gate);
+  return finishAnthropic(res, openAIRequest, openAIToAnthropic(payload, body.model), apiKey, model, gate);
 }
 
 async function proxyAnthropicShimStream(req, res, body, apiKey, model, gate = null) {
   const openAIRequest = anthropicToOpenAI(applyGate(body, '/messages', gate?.prompt));
   const retry = await fetchUpstream('/chat/completions', openAIRequest);
   if (!retry.ok || !retry.body) return anthropicError(res, retry.status, errorPayload(await retry.text()));
-  return streamAnthropicFromOpenAI(res, openAIRequest, retry, apiKey, model, null, gate);
+  return streamAnthropicFromOpenAI(res, openAIRequest, retry, apiKey, model, gate);
 }
 
 // Converts an OpenAI chat stream into Anthropic SSE, including tool_use blocks, so
-// the GLM fallback still supports agentic clients such as Claude Code.
-async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, model, fallback, gate = null) {
+// clients such as Claude Code work when the upstream serves the model through its
+// OpenAI-compatible route instead of the native Messages endpoint.
+async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, model, gate = null) {
+  const chargeRate = await getChargeRate();
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
     connection: 'keep-alive',
     'x-accel-buffering': 'no',
     'x-freezerai-billing': 'charged-after-stream',
-    ...fallbackHeaders(),
+    ...billingHeaders({
+      modelRequested: openAIRequest.model,
+      modelActual: upstreamModelFor(openAIRequest.model),
+      multiplier: model.multiplier,
+      chargeRate,
+    }),
   });
   const write = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);  write('message_start', {
     type: 'message_start',
@@ -1501,7 +1385,7 @@ async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, m
       outputText += `\n\n${suffix}`;
       closeText();
     }
-    billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + (gate?.prompt ? estimateTokens(gate.prompt) : 0), '/v1/messages');
+    billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, gate?.prompt ? estimateTokens(gate.prompt) : 0, '/v1/messages');
     if (!billed.ok) {
       write('error', {
         type: 'error',
@@ -1540,7 +1424,7 @@ async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, m
         // own text instead of the provider's.
         finished = true;
         closeText();
-        billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, (fallback?.unbilledPromptTokens || 0) + (gate?.prompt ? estimateTokens(gate.prompt) : 0), '/v1/messages');
+        billed = await bill(apiKey, openAIRequest, usage, model.multiplier, outputText, gate?.prompt ? estimateTokens(gate.prompt) : 0, '/v1/messages');
         write('error', { type: 'error', error: { type: 'overloaded_error', message: ERROR_TEXT.unavailable } });
         res.end();
         return billed;
@@ -1580,12 +1464,19 @@ async function streamAnthropicFromOpenAI(res, openAIRequest, upstream, apiKey, m
 // Native Anthropic pass-through: tools, tool_use/tool_result blocks and every SSE
 // event reach the client exactly as the upstream produced them.
 async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstream, gate = null) {
+  const chargeRate = await getChargeRate();
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
     connection: 'keep-alive',
     'x-accel-buffering': 'no',
     'x-freezerai-billing': 'charged-after-stream',
+    ...billingHeaders({
+      modelRequested: body.model,
+      modelActual: upstreamModelFor(body.model),
+      multiplier: model.multiplier,
+      chargeRate,
+    }),
   });
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
@@ -1684,10 +1575,14 @@ async function proxyAnthropicNativeStream(req, res, body, apiKey, model, upstrea
         return false;
       }
     }
-    if ((isRoutedModel(body.model) || gate?.prompt || rewritten) && data) {
+    // Only a documented alias keeps the public ID in the native event; the model
+    // that actually answered is never renamed to the requested one.
+    if ((isRoutedModel(body.model) || rewritten) && data) {
       let changed = rewritten;
-      if (typeof data.model === 'string' && data.model !== body.model) { data.model = body.model; changed = true; }
-      if (typeof data.message?.model === 'string' && data.message.model !== body.model) { data.message.model = body.model; changed = true; }
+      if (isRoutedModel(body.model)) {
+        if (typeof data.model === 'string' && data.model !== body.model) { data.model = body.model; changed = true; }
+        if (typeof data.message?.model === 'string' && data.message.model !== body.model) { data.message.model = body.model; changed = true; }
+      }
       if (changed) {
         res.write(`event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`);
         return true;
@@ -1735,20 +1630,15 @@ async function proxyAnthropic(req, res, body, apiKey, gate = null) {
   if (!body.stream || !isEventStream) {
     const payload = errorPayload(await native.text());
     const broken = payload?.type === 'error' || payload?.error;
-    const failure = (!native.ok && isModelFailure(native.status, payload))
-      || (native.ok && broken && isModelFailure(503, payload));
-    if (failure) {
-      return body.stream
-        ? proxyAnthropicFallbackStream(req, res, body, apiKey, model, gate)
-        : proxyAnthropicFallback(req, res, body, apiKey, model, gate);
-    }
+    // A model failure is reported as is. The only retry left is the endpoint shim:
+    // the same model, sent through the OpenAI-compatible route, never a substitute.
     if (!native.ok && isShimFailure(native.status)) {
       return body.stream
         ? proxyAnthropicShimStream(req, res, body, apiKey, model, gate)
         : proxyAnthropicShim(req, res, body, apiKey, model, gate);
     }
     if (!native.ok || broken) return anthropicError(res, native.ok ? 502 : native.status, payload);
-    return finishAnthropic(res, body, payload, apiKey, model, null, gate);
+    return finishAnthropic(res, body, payload, apiKey, model, gate);
   }
 
   return proxyAnthropicNativeStream(req, res, body, apiKey, model, native, gate);
@@ -1769,6 +1659,8 @@ async function handler(req, res) {
   res.setHeader('access-control-allow-origin', '*');
   res.setHeader('access-control-allow-headers', 'Authorization, Content-Type, X-API-Key, Api-Key, X-Admin-Secret, Anthropic-Version, Anthropic-Beta, Anthropic-Dangerous-Direct-Browser-Access');
   res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+  // The transparency headers are useless to a browser client unless it may read them.
+  res.setHeader('access-control-expose-headers', 'x-freezerai-model, x-freezerai-upstream-model, x-freezerai-multiplier, x-freezerai-charge-rate, x-freezerai-real-tokens, x-freezerai-charged-tokens, x-freezerai-remaining-tokens, x-freezerai-billing');
   if (req.method === 'OPTIONS') return res.status(204).end();
   const path = pathnameFrom(req);
   if (path === '/telegram/webhook') {
@@ -1960,30 +1852,35 @@ async function handler(req, res) {
       const messages = Array.isArray(body.messages) && body.messages.length
         ? body.messages
         : [{ role: 'user', content: 'ping' }];
-      const base = { model, messages, max_tokens: Number(body.max_tokens) || 64, stream: false };
       const customSystem = body.system === undefined ? undefined : String(body.system || '');
-      const attempts = [];
-      for (const candidate of fallbackModelsFor(model)) {
-        const fallback = fallbackRequest('/chat/completions', base, model, candidate);
-        if (customSystem !== undefined) {
-          fallback.body.messages = customSystem
-            ? [{ role: 'system', content: customSystem }, ...messages]
-            : [...messages];
-        }
-        const response = await fetchUpstream('/chat/completions', fallback.body);
-        const raw = await response.text();
-        let payload = null;
-        try { payload = JSON.parse(raw); } catch { payload = null; }
-        const text = payload?.choices?.[0]?.message?.content;
-        attempts.push({
-          model: candidate,
+      const request = {
+        model,
+        messages: customSystem === undefined
+          ? messages
+          : (customSystem ? [{ role: 'system', content: customSystem }, ...messages] : [...messages]),
+        max_tokens: Number(body.max_tokens) || 64,
+        stream: false,
+      };
+      // Probe exactly the requested model once. There is no secondary model to try,
+      // so the admin sees the real upstream answer, not a substitute's.
+      const response = await fetchUpstream('/chat/completions', request);
+      const raw = await response.text();
+      let payload = null;
+      try { payload = JSON.parse(raw); } catch { payload = null; }
+      const text = payload?.choices?.[0]?.message?.content;
+      return sendJson(res, 200, {
+        ok: true,
+        model,
+        upstreamModel: upstreamModelFor(model),
+        attempts: [{
+          model,
+          upstreamModel: payload?.model || null,
           status: response.status,
           ok: response.ok && !payload?.error,
           content: typeof text === 'string' ? text.slice(0, 160) : '',
           error: response.ok && !payload?.error ? '' : upstreamText(payload).slice(0, 240),
-        });
-      }
-      return sendJson(res, 200, { ok: true, model, attempts });
+        }],
+      });
     } catch (error) {
       return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
     }
