@@ -123,6 +123,64 @@ python -m unittest -v test_plugin.py
 
 ---
 
+# FreezerAI Review Guard для FunPay Cardinal
+
+Плагин реагирует на плохой отзыв: возвращает деньги по заказу и блокирует все FreezerAI ключи, которые были выданы покупателю. Ядро Cardinal не меняется.
+
+## Что делает
+
+1. Слушает `NEW_FEEDBACK` и `FEEDBACK_CHANGED`; срабатывает на отзыв со звёздами от `1` до `badReviewMaxStars` (по умолчанию `3`).
+2. Находит ключи заказа: из записи о выдаче, `order_secrets` или истории чата. Логика та же, что у Review Bonus, поэтому плагин работает и для заказов, выданных до его установки.
+3. Оформляет возврат через FunPay `account.refund`.
+4. После успешного возврата блокирует ключи через `POST /api/admin/block` FreezerAI.
+5. Пишет результат в `storage/plugins/freezerai_review_guard_orders.json`. Повторное событие, изменение отзыва или перезапуск Cardinal не делают второй возврат и не банят ключи повторно.
+6. Уведомляет админа в Telegram. Если возврат не удался, ключи по умолчанию остаются активными, а в уведомлении будет причина; так покупатель не теряет и деньги, и доступ одновременно.
+
+## Установка
+
+1. Скопируй `freezerai_review_guard.py` в папку `plugins/` рядом с `cardinal.py`.
+2. Создай `storage/plugins/freezerai_review_guard.json` по образцу `freezerai_review_guard.example.json`.
+3. Укажи в `adminSecret` то же значение, что в `ADMIN_CREDIT_SECRET` на сервере FreezerAI.
+4. Перезапусти Cardinal. В логе появится `[FREEZERAI GUARD] ... готов.`
+
+## Настройки
+
+| Поле | По умолчанию | Значение |
+| --- | --- | --- |
+| `enabled` | `true` | Включить плагин |
+| `apiBase` | `https://freezerai.vercel.app` | Адрес FreezerAI |
+| `adminSecret` | пусто | Секрет для `/api/admin/block` |
+| `badReviewMaxStars` | `3` | Максимальное число звёзд, которое считается плохим отзывом |
+| `refundOnBadReview` | `true` | Делать возврат денег |
+| `blockKeys` | `true` | Блокировать выданные ключи |
+| `blockWhenRefundFails` | `false` | Блокировать ключи даже если возврат не удался |
+| `dryRun` | `false` | Только логировать действия, ничего не возвращать и не блокировать |
+| `notifyTelegram` | `true` | Уведомлять админа в Telegram |
+| `requestTimeout` | `20` | Таймаут HTTP-запроса, секунды |
+
+Перед первым запуском на боевом Cardinal рекомендуется поставить `"dryRun": true`, оставить один плохой отзыв и проверить лог. Потом выключить dry-run.
+
+## Ручной повтор
+
+В Telegram-боте Cardinal:
+
+```text
+/refundguard STA8GV64
+```
+
+Команда повторно читает заказ и запускает возврат, если он ещё не был оформлен. Если возврат уже прошёл, плагин ответит, что повтор не нужен.
+
+## Проверка
+
+```bash
+cd funpay-plugin
+python -m unittest -v test_review_guard.py
+```
+
+Тесты подменяют FunPayAPI и проверяют порог звёзд, возврат, блокировку, идемпотентность, dry-run и поведение при неудачном возврате.
+
+---
+
 # FreezerAI AI Assistant для FunPay Cardinal
 
 Второй плагин: отвечает покупателям в чатах FunPay через ИИ, знает все лоты, цены и наличие, защищён от промпт-инжекта и зовёт человека по команде «!оператор».

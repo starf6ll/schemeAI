@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "apiBase": "https://freezerai.vercel.app",
+  "adminSecret": "CHANGE_ME_TO_ADMIN_CREDIT_SECRET",
+  "badReviewMaxStars": 3,
+  "refundOnBadReview": true,
+  "blockKeys": true,
+  "blockWhenRefundFails": false,
+  "dryRun": false,
+  "notifyTelegram": true,
+  "requestTimeout": 20
+}
