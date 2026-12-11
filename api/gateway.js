@@ -187,14 +187,28 @@ export function fallbackModel() {
   return DEFAULT_FALLBACK;
 }
 
-// Returns every model worth trying. There is exactly one: the cheap default. An
-// uncensored request stays uncensored, because downgrading it would change the
-// product. DeepSeek is never used: its guardrails turn ordinary requests into
-// refusals. When the default itself is the requested model there is nothing left
-// to try, so the caller returns a clean error instead of paying for a pricier model.
+// A Claude outage keeps the buyer on a model of comparable quality instead of the
+// cheap default: Fable and Opus fall back to Kimi K3.1 Pro, Sonnet to Kimi K3.
+// Haiku and every other family keep the general default. An uncensored request
+// stays uncensored, because downgrading it would change the product. DeepSeek is
+// never used: its guardrails turn ordinary requests into refusals. When the chosen
+// fallback is the requested model there is nothing left to try, so the caller
+// returns a clean error instead of paying for a pricier model.
+const CLAUDE_FALLBACKS = [
+  [/^claude-(?:fable|opus)/i, 'kimi-k3.1-pro'],
+  [/^claude-sonnet/i, 'kimi-k3'],
+];
+
 export function fallbackModelsFor(requestedModel) {
   if (typeof requestedModel === 'string' && /uncensored/i.test(requestedModel)) {
     return ['glm-5.3-flash-uncensored'];
+  }
+  if (typeof requestedModel === 'string') {
+    const claude = CLAUDE_FALLBACKS.find(([pattern]) => pattern.test(requestedModel));
+    if (claude) {
+      const fallback = claude[1];
+      return fallback === requestedModel ? [] : [fallback];
+    }
   }
   const fallback = fallbackModel();
   return fallback === requestedModel ? [] : [fallback];
