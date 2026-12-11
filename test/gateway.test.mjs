@@ -425,6 +425,38 @@ test('runtime upstream key management requires the admin secret and never echoes
   assert.equal(saved.data.count, 1);
 });
 
+test('upstream credits endpoint reports the real balance to admins only', async (t) => {
+  fallbackFixture(t);
+  const secret = process.env.ADMIN_CREDIT_SECRET;
+  t.after(() => {
+    if (secret === undefined) delete process.env.ADMIN_CREDIT_SECRET;
+    else process.env.ADMIN_CREDIT_SECRET = secret;
+  });
+  process.env.ADMIN_CREDIT_SECRET = 'admin-fixture';
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push({ url: String(url), auth: init?.headers?.authorization });
+    const path = new URL(url).pathname;
+    if (path.endsWith('/dashboard/billing/subscription')) {
+      return Response.json({ object: 'billing_subscription', hard_limit_usd: 0.08 });
+    }
+    if (path.endsWith('/dashboard/billing/usage')) {
+      return Response.json({ object: 'list', total_usage: 12 });
+    }
+    throw Error(`Unexpected upstream request ${url}`);
+  });
+
+  assert.equal((await request('/admin/upstream/credits')).statusCode, 403);
+
+  const response = await request('/admin/upstream/credits', 'GET', { 'x-admin-secret': 'admin-fixture' });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.data.balanceUsd, 0.08);
+  assert.equal(response.data.usedCents, 12);
+  assert.equal(response.data.key, 'test-f…ure');
+  assert.equal(calls.length, 2);
+  for (const call of calls) assert.equal(call.auth, 'Bearer test-fixture');
+});
+
 test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t) => {
   const names = ['ETAGE_API_KEY', 'UPSTREAM_BASE_URL', 'KV_REST_API_URL', 'KV_REST_API_TOKEN'];
   const vars = Object.fromEntries(names.map((name) => [name, process.env[name]]));

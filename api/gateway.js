@@ -44,6 +44,7 @@ function pathnameFrom(req) {
   if (path === '/api/admin/notices') return '/admin/notices';
   if (path === '/api/admin/notices/remove') return '/admin/notices/remove';
   if (path === '/api/admin/upstream') return '/admin/upstream';
+  if (path === '/api/admin/upstream/credits') return '/admin/upstream/credits';
   if (path === '/api/admin/stats') return '/admin/stats';
   if (path === '/api/admin/health') return '/admin/health';
   if (path === '/api/admin/probe') return '/admin/probe';
@@ -1858,6 +1859,46 @@ async function handler(req, res) {
     } catch (error) {
       return sendJson(res, 500, { error: { message: error.message, type: 'server_error' } });
     }
+  }
+
+  // Etage exposes the OpenAI-style billing routes, so the owner can see the real
+  // remaining balance without signing in to the website. A 403 "insufficient
+  // balance" on chat is then explained by an actual number instead of a guess.
+  if (path === '/admin/upstream/credits') {
+    if (req.method !== 'GET') return sendJson(res, 405, { error: { message: 'Use GET.' } }, { allow: 'GET' });
+    if (!adminRequestAllowed(req)) return adminForbidden(res, 'Upstream credits are forbidden.');
+    const keys = upstreamKeyPlan();
+    if (!keys.length) return sendJson(res, 503, { error: { message: 'No upstream key is configured.', type: 'configuration_error' } });
+    const base = (upstreamBaseUrlOverride() || process.env.UPSTREAM_BASE_URL || 'https://api.etage.one/v1').replace(/\/+$/, '');
+    const key = keys[0];
+    const read = async (endpoint) => {
+      try {
+        const response = await fetch(`${base}${endpoint}`, {
+          headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
+          signal: AbortSignal.timeout(10_000),
+        });
+        let payload = null;
+        try { payload = await response.json(); } catch { payload = null; }
+        return { status: response.status, ok: response.ok && !payload?.error, payload };
+      } catch (error) {
+        return { status: 0, ok: false, error: String(error?.message || 'network_error') };
+      }
+    };
+    const today = new Date().toISOString().slice(0, 10);
+    const [subscription, usage] = await Promise.all([
+      read('/dashboard/billing/subscription'),
+      read(`/dashboard/billing/usage?start_date=2020-01-01&end_date=${today}`),
+    ]);
+    const remaining = Number(subscription.payload?.hard_limit_usd);
+    return sendJson(res, 200, {
+      ok: true,
+      key: maskSecret(key),
+      baseUrl: base,
+      balanceUsd: Number.isFinite(remaining) ? remaining : null,
+      usedCents: Number.isFinite(Number(usage.payload?.total_usage)) ? Number(usage.payload.total_usage) : null,
+      subscription,
+      usage,
+    });
   }
 
   if (path === '/admin/stats') {
