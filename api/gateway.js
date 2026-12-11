@@ -17,7 +17,9 @@ import {
   saveUpstreamOverride,
   unparkUpstreamKey,
   upstreamBaseUrlOverride,
+  upstreamHotKeys,
   upstreamKeyPlan,
+  upstreamKeys,
 } from '../lib/upstream-keys.js';
 
 const jsonHeaders = {
@@ -1864,14 +1866,17 @@ async function handler(req, res) {
   // Etage exposes the OpenAI-style billing routes, so the owner can see the real
   // remaining balance without signing in to the website. A 403 "insufficient
   // balance" on chat is then explained by an actual number instead of a guess.
+  // Every effective key is checked: the runtime override and the env fallback are
+  // different keys, and a balance on one says nothing about the other.
   if (path === '/admin/upstream/credits') {
     if (req.method !== 'GET') return sendJson(res, 405, { error: { message: 'Use GET.' } }, { allow: 'GET' });
     if (!adminRequestAllowed(req)) return adminForbidden(res, 'Upstream credits are forbidden.');
-    const keys = upstreamKeyPlan();
+    await refreshUpstreamOverride({ force: true });
+    const keys = upstreamKeys();
     if (!keys.length) return sendJson(res, 503, { error: { message: 'No upstream key is configured.', type: 'configuration_error' } });
     const base = (upstreamBaseUrlOverride() || process.env.UPSTREAM_BASE_URL || 'https://api.etage.one/v1').replace(/\/+$/, '');
-    const key = keys[0];
-    const read = async (endpoint) => {
+    const hot = upstreamHotKeys();
+    const read = async (key, endpoint) => {
       try {
         const response = await fetch(`${base}${endpoint}`, {
           headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
@@ -1885,20 +1890,22 @@ async function handler(req, res) {
       }
     };
     const today = new Date().toISOString().slice(0, 10);
-    const [subscription, usage] = await Promise.all([
-      read('/dashboard/billing/subscription'),
-      read(`/dashboard/billing/usage?start_date=2020-01-01&end_date=${today}`),
-    ]);
-    const remaining = Number(subscription.payload?.hard_limit_usd);
-    return sendJson(res, 200, {
-      ok: true,
-      key: maskSecret(key),
-      baseUrl: base,
-      balanceUsd: Number.isFinite(remaining) ? remaining : null,
-      usedCents: Number.isFinite(Number(usage.payload?.total_usage)) ? Number(usage.payload.total_usage) : null,
-      subscription,
-      usage,
-    });
+    const accounts = await Promise.all(keys.map(async (key) => {
+      const [subscription, usage] = await Promise.all([
+        read(key, '/dashboard/billing/subscription'),
+        read(key, `/dashboard/billing/usage?start_date=2020-01-01&end_date=${today}`),
+      ]);
+      const remaining = Number(subscription.payload?.hard_limit_usd);
+      return {
+        key: maskSecret(key),
+        source: hot.includes(key) ? 'runtime' : 'env',
+        status: subscription.status,
+        balanceUsd: Number.isFinite(remaining) ? remaining : null,
+        usedCents: Number.isFinite(Number(usage.payload?.total_usage)) ? Number(usage.payload.total_usage) : null,
+        error: subscription.ok ? '' : String(subscription.payload?.error?.message || subscription.payload?.message || subscription.error || ''),
+      };
+    }));
+    return sendJson(res, 200, { ok: true, baseUrl: base, accounts });
   }
 
   if (path === '/admin/stats') {

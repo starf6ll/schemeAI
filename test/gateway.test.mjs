@@ -435,6 +435,11 @@ test('upstream credits endpoint reports the real balance to admins only', async 
   process.env.ADMIN_CREDIT_SECRET = 'admin-fixture';
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).hostname === 'redis.example') {
+      const body = JSON.parse(init.body);
+      const empty = () => ({ result: null });
+      return Response.json(Array.isArray(body[0]) ? body.map(empty) : empty());
+    }
     calls.push({ url: String(url), auth: init?.headers?.authorization });
     const path = new URL(url).pathname;
     if (path.endsWith('/dashboard/billing/subscription')) {
@@ -450,9 +455,11 @@ test('upstream credits endpoint reports the real balance to admins only', async 
 
   const response = await request('/admin/upstream/credits', 'GET', { 'x-admin-secret': 'admin-fixture' });
   assert.equal(response.statusCode, 200);
-  assert.equal(response.data.balanceUsd, 0.08);
-  assert.equal(response.data.usedCents, 12);
-  assert.equal(response.data.key, 'test-f…ure');
+  assert.equal(response.data.accounts.length, 1);
+  assert.equal(response.data.accounts[0].balanceUsd, 0.08);
+  assert.equal(response.data.accounts[0].usedCents, 12);
+  assert.equal(response.data.accounts[0].source, 'env');
+  assert.equal(response.data.accounts[0].key, 'test-f…ure');
   assert.equal(calls.length, 2);
   for (const call of calls) assert.equal(call.auth, 'Bearer test-fixture');
 });
