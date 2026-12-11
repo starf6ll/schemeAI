@@ -1895,13 +1895,26 @@ async function handler(req, res) {
         read(key, '/dashboard/billing/subscription'),
         read(key, `/dashboard/billing/usage?start_date=2020-01-01&end_date=${today}`),
       ]);
-      const remaining = Number(subscription.payload?.hard_limit_usd);
+      const limit = subscription.payload || {};
+      const hard = Number(limit.hard_limit_usd);
+      const soft = Number(limit.soft_limit_usd);
+      const system = Number(limit.system_hard_limit_usd);
+      const usedCents = Number(usage.payload?.total_usage);
+      // New API substitutes the literal 100000000 when the token is unlimited; it is
+      // a sentinel, not a hundred million dollars, and the account balance it hides is
+      // not readable with an sk- key at all.
+      const unlimited = hard === 100000000 && soft === 100000000 && system === 100000000;
+      const usedUsd = Number.isFinite(usedCents) ? usedCents / 100 : null;
+      const balanceUsd = !unlimited && Number.isFinite(hard) && usedUsd !== null
+        ? Number((hard - usedUsd).toFixed(6))
+        : null;
       return {
         key: maskSecret(key),
         source: hot.includes(key) ? 'runtime' : 'env',
         status: subscription.status,
-        balanceUsd: Number.isFinite(remaining) ? remaining : null,
-        usedCents: Number.isFinite(Number(usage.payload?.total_usage)) ? Number(usage.payload.total_usage) : null,
+        unlimited,
+        balanceUsd,
+        usedUsd,
         error: subscription.ok ? '' : String(subscription.payload?.error?.message || subscription.payload?.message || subscription.error || ''),
       };
     }));

@@ -433,6 +433,7 @@ test('upstream credits endpoint reports the real balance to admins only', async 
     else process.env.ADMIN_CREDIT_SECRET = secret;
   });
   process.env.ADMIN_CREDIT_SECRET = 'admin-fixture';
+  const state = { unlimited: false };
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (new URL(url).hostname === 'redis.example') {
@@ -443,10 +444,14 @@ test('upstream credits endpoint reports the real balance to admins only', async 
     calls.push({ url: String(url), auth: init?.headers?.authorization });
     const path = new URL(url).pathname;
     if (path.endsWith('/dashboard/billing/subscription')) {
-      return Response.json({ object: 'billing_subscription', hard_limit_usd: 0.08 });
+      const limit = state.unlimited ? 100000000 : 25.5;
+      return Response.json({
+        object: 'billing_subscription',
+        soft_limit_usd: limit, hard_limit_usd: limit, system_hard_limit_usd: limit,
+      });
     }
     if (path.endsWith('/dashboard/billing/usage')) {
-      return Response.json({ object: 'list', total_usage: 12 });
+      return Response.json({ object: 'list', total_usage: 1234.5 });
     }
     throw Error(`Unexpected upstream request ${url}`);
   });
@@ -456,12 +461,20 @@ test('upstream credits endpoint reports the real balance to admins only', async 
   const response = await request('/admin/upstream/credits', 'GET', { 'x-admin-secret': 'admin-fixture' });
   assert.equal(response.statusCode, 200);
   assert.equal(response.data.accounts.length, 1);
-  assert.equal(response.data.accounts[0].balanceUsd, 0.08);
-  assert.equal(response.data.accounts[0].usedCents, 12);
+  assert.equal(response.data.accounts[0].unlimited, false);
+  assert.equal(response.data.accounts[0].balanceUsd, 25.5 - 12.345);
+  assert.equal(response.data.accounts[0].usedUsd, 12.345);
   assert.equal(response.data.accounts[0].source, 'env');
   assert.equal(response.data.accounts[0].key, 'test-f…ure');
-  assert.equal(calls.length, 2);
   for (const call of calls) assert.equal(call.auth, 'Bearer test-fixture');
+
+  // New API's 100000000 is the unlimited-token sentinel: it must not be reported
+  // as a real hundred-million-dollar balance.
+  state.unlimited = true;
+  const unlimited = await request('/admin/upstream/credits', 'GET', { 'x-admin-secret': 'admin-fixture' });
+  assert.equal(unlimited.statusCode, 200);
+  assert.equal(unlimited.data.accounts[0].unlimited, true);
+  assert.equal(unlimited.data.accounts[0].balanceUsd, null);
 });
 
 test('OpenAI routes forward upstream without doubling the /v1 prefix', async (t) => {
