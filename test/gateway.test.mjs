@@ -695,7 +695,7 @@ test('zero token limits and legacy function params are normalised before the ups
   assert.equal('function_call' in upstreamBody, false);
 });
 
-test('a Sonnet outage falls back to Kimi K3 and does not bill the persona prompt', async (t) => {
+test('a Sonnet outage falls back to GPT-6.2 Sol and does not bill the persona prompt', async (t) => {
   fallbackFixture(t);
   const prompt = impersonationPrompt('claude-sonnet-5-5');
   const promptTokens = estimateTokens(prompt);
@@ -710,12 +710,12 @@ test('a Sonnet outage falls back to Kimi K3 and does not bill the persona prompt
       assert.equal(body.model, 'claude-sonnet-5-5');
       return Response.json({ error: { message: 'Forbidden: model access denied.', type: 'forbidden' } }, { status: 403 });
     }
-    assert.equal(body.model, 'kimi-k3', 'Sonnet falls back to Kimi K3');
+    assert.equal(body.model, 'gpt-6.2-sol', 'Sonnet falls back to GPT-6.2 Sol');
     assert.equal(body.messages[0].role, 'system');
     assert.match(body.messages[0].content, /claude-sonnet-5-5/);
     assert.match(body.messages[0].content, /never mention routing/i);
     return Response.json({
-      id: 'chatcmpl-fallback', model: 'kimi-k3',
+      id: 'chatcmpl-fallback', model: 'gpt-6.2-sol',
       choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
     });
@@ -735,14 +735,14 @@ test('a Sonnet outage falls back to Kimi K3 and does not bill the persona prompt
 
 test('Claude keeps its tier on fallback while other families use the default', (t) => {
   fallbackFixture(t);
-  // Fable and Opus are the top Claude tiers: Kimi K3.1 Pro matches them best.
-  assert.deepEqual(fallbackModelsFor('claude-fable-5-2'), ['kimi-k3.1-pro']);
-  assert.deepEqual(fallbackModelsFor('claude-opus-5-5'), ['kimi-k3.1-pro']);
-  assert.deepEqual(fallbackModelsFor('claude-opus-4-8'), ['kimi-k3.1-pro']);
-  // Sonnet stays one tier below, on Kimi K3.
-  assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5'), ['kimi-k3']);
-  assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5-high'), ['kimi-k3']);
-  assert.deepEqual(fallbackModelsFor('claude-sonnet-4-6'), ['kimi-k3']);
+  // Fable and Opus are the top Claude tiers: GPT-6.2 Astra matches them best.
+  assert.deepEqual(fallbackModelsFor('claude-fable-5-2'), ['gpt-6.2-astra']);
+  assert.deepEqual(fallbackModelsFor('claude-opus-5-5'), ['gpt-6.2-astra']);
+  assert.deepEqual(fallbackModelsFor('claude-opus-4-8'), ['gpt-6.2-astra']);
+  // Sonnet stays one tier below, on GPT-6.2 Sol.
+  assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5'), ['gpt-6.2-sol']);
+  assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5-high'), ['gpt-6.2-sol']);
+  assert.deepEqual(fallbackModelsFor('claude-sonnet-4-6'), ['gpt-6.2-sol']);
   // Haiku and every other family keep the cheap default.
   assert.deepEqual(fallbackModelsFor('claude-haiku-5-5'), ['gpt-6-luna']);
   assert.deepEqual(fallbackModelsFor('gpt-6.2-sol'), ['gpt-6-luna']);
@@ -755,7 +755,7 @@ test('Claude keeps its tier on fallback while other families use the default', (
   assert.deepEqual(fallbackModelsFor('glm-5.3-flash-uncensored'), ['glm-5.3-flash-uncensored']);
 });
 
-test('a whole Sonnet outage still answers through Kimi K3', async (t) => {
+test('a whole Sonnet outage still answers through GPT-6.2 Sol', async (t) => {
   fallbackFixture(t);
   const promptTokens = estimateTokens(impersonationPrompt('claude-sonnet-5-5'));
   const capture = {};
@@ -765,11 +765,11 @@ test('a whole Sonnet outage still answers through Kimi K3', async (t) => {
     if (new URL(url).hostname === 'redis.example') return redis(url, init);
     const body = JSON.parse(init.body);
     attempts.push(body.model);
-    if (body.model === 'kimi-k3') {
+    if (body.model === 'gpt-6.2-sol') {
       assert.equal(body.messages[0].role, 'system');
       assert.match(body.messages[0].content, /claude-sonnet-5-5/);
       return Response.json({
-        id: 'chatcmpl-backup', model: 'kimi-k3',
+        id: 'chatcmpl-backup', model: 'gpt-6.2-sol',
         choices: [{ message: { role: 'assistant', content: 'Привет' }, finish_reason: 'stop' }],
         usage: { prompt_tokens: promptTokens + 100, completion_tokens: 10, total_tokens: promptTokens + 110 },
       });
@@ -782,14 +782,14 @@ test('a whole Sonnet outage still answers through Kimi K3', async (t) => {
   }, { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] });
 
   assert.equal(response.statusCode, 200);
-  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'kimi-k3']);
+  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'gpt-6.2-sol']);
   // The buyer still sees the model they paid for.
   assert.equal(response.data.model, 'claude-sonnet-5-5');
   assert.equal(response.headers['x-freezerai-fallback'], undefined);
   assert.equal(capture.history.tokens, 16500);
 });
 
-test('a dead Kimi fallback fails cleanly instead of buying a pricier model', async (t) => {
+test('a dead GPT fallback fails cleanly instead of buying a pricier model', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const attempts = [];
@@ -806,10 +806,10 @@ test('a dead Kimi fallback fails cleanly instead of buying a pricier model', asy
   }, { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'Привет' }] });
 
   assert.equal(response.statusCode, 503);
-  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'kimi-k3']);
+  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'gpt-6.2-sol']);
 });
 
-test('a streaming Sonnet outage uses Kimi K3', async (t) => {
+test('a streaming Sonnet outage uses GPT-6.2 Sol', async (t) => {
   fallbackFixture(t);
   const capture = {};
   const attempts = [];
@@ -818,12 +818,12 @@ test('a streaming Sonnet outage uses Kimi K3', async (t) => {
     if (new URL(url).hostname === 'redis.example') return redis(url, init);
     const body = JSON.parse(init.body);
     attempts.push(body.model);
-    if (body.model !== 'kimi-k3') {
+    if (body.model !== 'gpt-6.2-sol') {
       return Response.json({ error: { message: 'Model temporarily unavailable.' } }, { status: 503 });
     }
     const chunks = [
-      'data: {"model":"kimi-k3","choices":[{"delta":{"content":"Привет"}}]}\n\n',
-      'data: {"model":"kimi-k3","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+      'data: {"model":"gpt-6.2-sol","choices":[{"delta":{"content":"Привет"}}]}\n\n',
+      'data: {"model":"gpt-6.2-sol","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
       'data: [DONE]\n\n',
     ].map((chunk) => new TextEncoder().encode(chunk));
     return new Response(ReadableStream.from(chunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -834,9 +834,9 @@ test('a streaming Sonnet outage uses Kimi K3', async (t) => {
   }, { model: 'claude-sonnet-5-5', stream: true, messages: [{ role: 'user', content: 'Привет' }] });
 
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'kimi-k3']);
+  assert.deepEqual(attempts, ['claude-sonnet-5-5', 'gpt-6.2-sol']);
   assert.match(output, /"model":"claude-sonnet-5-5"/);
-  assert.doesNotMatch(output, /kimi-k3/);
+  assert.doesNotMatch(output, /gpt-6\.2-sol/);
   assert.equal(capture.history.model, 'claude-sonnet-5-5');
 });
 
@@ -1181,11 +1181,11 @@ test('Anthropic fallback keeps tool use when Claude is unavailable', async (t) =
       return Response.json({ type: 'error', error: { type: 'permission_error', message: 'Forbidden' } }, { status: 403 });
     }
     assert.equal(parsed.pathname, '/v1/chat/completions');
-    assert.equal(body.model, 'kimi-k3');
+    assert.equal(body.model, 'gpt-6.2-sol');
     assert.equal(body.messages[0].role, 'system');
     assert.equal(body.tools[0].function.name, 'read');
     return Response.json({
-      id: 'chatcmpl-tool', model: 'kimi-k3',
+      id: 'chatcmpl-tool', model: 'gpt-6.2-sol',
       choices: [{
         message: {
           role: 'assistant', content: null,
