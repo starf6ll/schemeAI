@@ -425,6 +425,33 @@ test('runtime upstream key management requires the admin secret and never echoes
   assert.equal(saved.data.count, 1);
 });
 
+test('replaceEnv can be flipped without losing the stored runtime key', async (t) => {
+  fallbackFixture(t);
+  const secret = process.env.ADMIN_CREDIT_SECRET;
+  t.after(() => {
+    if (secret === undefined) delete process.env.ADMIN_CREDIT_SECRET;
+    else process.env.ADMIN_CREDIT_SECRET = secret;
+  });
+  process.env.ADMIN_CREDIT_SECRET = 'admin-fixture';
+  const stored = JSON.stringify({
+    keys: ['sk-HotKey12345'], baseUrl: 'https://upstream.example/v1', replaceEnv: true,
+  });
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const body = JSON.parse(init.body);
+    const answer = (command) => {
+      const verb = String(command[0]).toLowerCase();
+      if (verb === 'get') return { result: stored };
+      return { result: 'OK' };
+    };
+    return Response.json(Array.isArray(body[0]) ? body.map(answer) : answer(body));
+  });
+
+  const response = await request('/admin/upstream', 'POST', { 'x-admin-secret': 'admin-fixture' }, { replaceEnv: false });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.data.keys, ['sk-Hot…345']);
+  assert.equal(response.data.replaceEnv, false);
+});
+
 test('upstream credits endpoint reports the real balance to admins only', async (t) => {
   fallbackFixture(t);
   const secret = process.env.ADMIN_CREDIT_SECRET;

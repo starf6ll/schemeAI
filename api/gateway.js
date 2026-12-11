@@ -15,6 +15,7 @@ import {
   parkUpstreamKey,
   refreshUpstreamOverride,
   saveUpstreamOverride,
+  setUpstreamMode,
   unparkUpstreamKey,
   upstreamBaseUrlOverride,
   upstreamHotKeys,
@@ -1825,13 +1826,15 @@ async function handler(req, res) {
     try {
       if (req.method === 'GET') {
         const hot = await refreshUpstreamOverride({ force: true });
+        const envKeys = keyList(process.env.ETAGE_API_KEY).concat(keyList(process.env.ETAGE_API_KEYS));
         return sendJson(res, 200, {
           ok: true,
           keys: hot.keys.map(maskSecret),
           count: hot.keys.length,
           baseUrl: hot.baseUrl || null,
           replaceEnv: hot.replaceEnv,
-          envKeys: keyList(process.env.ETAGE_API_KEY).length + keyList(process.env.ETAGE_API_KEYS).length,
+          env: envKeys.map(maskSecret),
+          envKeys: envKeys.length,
         });
       }
       if (req.method !== 'POST') {
@@ -1844,6 +1847,20 @@ async function handler(req, res) {
       }
       const keys = keyList(body.apiKey ?? body.key ?? body.keys ?? body.apiKeys ?? '');
       const baseUrl = String(body.baseUrl || '').trim();
+      // Mode-only update: flip replaceEnv without touching the stored keys. This
+      // lets the owner hand control back to ETAGE_API_KEY without deleting a key
+      // that is not available anywhere else.
+      if (body.replaceEnv !== undefined && !keys.length && !baseUrl) {
+        const updated = await setUpstreamMode(body.replaceEnv !== false);
+        if (!updated) return sendJson(res, 404, { error: { message: 'No runtime key is stored.', type: 'not_found_error' } });
+        return sendJson(res, 200, {
+          ok: true,
+          keys: updated.keys.map(maskSecret),
+          count: updated.keys.length,
+          baseUrl: updated.baseUrl || null,
+          replaceEnv: updated.replaceEnv,
+        });
+      }
       if (!keys.length && !baseUrl) {
         return sendJson(res, 400, { error: { message: 'apiKey or baseUrl is required.', type: 'invalid_request_error' } });
       }
