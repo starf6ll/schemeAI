@@ -38,6 +38,7 @@
     { "source": "/api/admin/notices", "destination": "/api/gateway?route=/admin/notices" },
     { "source": "/api/admin/notices/remove", "destination": "/api/gateway?route=/admin/notices/remove" },
     { "source": "/api/admin/upstream", "destination": "/api/gateway?route=/admin/upstream" },
+    { "source": "/api/admin/upstream/credits", "destination": "/api/gateway?route=/admin/upstream/credits" },
     { "source": "/api/admin/stats", "destination": "/api/gateway?route=/admin/stats" },
     { "source": "/api/admin/health", "destination": "/api/gateway?route=/admin/health" },
     { "source": "/api/admin/probe", "destination": "/api/gateway?route=/admin/probe" },
