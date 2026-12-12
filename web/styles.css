@@ -179,6 +179,9 @@ code, pre { font-family: var(--mono); }
 
 .console { position: relative; min-width: 0; padding: 18px; overflow: hidden; border: 1px solid var(--line); border-radius: 20px; background: var(--surface); transition: background-color var(--motion) var(--ease), border-color var(--motion) var(--ease); }
 .console-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.page-dashboard .console-bar { align-items: flex-start; }
+.page-dashboard .console { padding-top: 16px; }
+.console-bar + .endpoint-line { margin-top: 14px; }
 .console-bar h2 { font-size: .8125rem; font-weight: 750; letter-spacing: -.01em; }
 .segments { position: relative; isolation: isolate; flex: none; display: grid; grid-template-columns: 1fr 1fr; height: 34px; padding: 3px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); }
 .segments::before { content: ''; position: absolute; z-index: -1; inset: 3px auto 3px 3px; width: calc(50% - 3px); border-radius: 999px; background: var(--ink); transition: transform var(--motion) var(--ease-out); }
@@ -273,6 +276,7 @@ code, pre { font-family: var(--mono); }
 .closing .button:hover .symbol { transform: translateX(3px); }
 
 .page-heading { padding-block: clamp(18px, 3.5vw, 36px) 0; }
+.page-dashboard .page-heading { margin-bottom: 18px; }
 .page-heading h1 { font-size: clamp(2.3rem, 5.6vw, 4.2rem); line-height: .98; letter-spacing: -.06em; }
 .page-heading p { max-width: 62ch; margin-top: 14px; color: var(--muted); font-size: 1rem; line-height: 1.55; }
 .page-privacy .page-heading { max-width: 780px; }
@@ -337,15 +341,17 @@ input::placeholder { color: var(--muted); font-weight: 450; opacity: 1; }
 
 .account-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .account-layout > .console { grid-column: 1 / -1; }
-.balance-panel { min-width: 0; padding: 22px; border: 1px solid var(--line-dark); border-radius: var(--radius); background: var(--dark); color: var(--on-dark); }
-.balance-panel header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.balance-panel { min-width: 0; padding: 18px; border: 1px solid var(--line-dark); border-radius: var(--radius); background: var(--dark); color: var(--on-dark); }
+.balance-panel header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .balance-panel h2 { color: var(--muted-dark); font-size: .75rem; font-weight: 650; }
 .balance-panel .icon-button { width: 34px; height: 34px; flex-basis: 34px; border-color: var(--line-dark); background: var(--dark-2); color: var(--on-dark); }
-.balance-number { display: block; margin-top: 18px; overflow-wrap: anywhere; color: var(--on-dark); font-size: clamp(2.4rem, 5vw, 3.6rem); font-weight: 750; font-variant-numeric: tabular-nums; letter-spacing: -.05em; line-height: 1; }
+.balance-number { display: block; margin-top: 14px; overflow-wrap: anywhere; color: var(--on-dark); font-size: clamp(2.4rem, 5vw, 3.6rem); font-weight: 750; font-variant-numeric: tabular-nums; letter-spacing: -.05em; line-height: 1; }
 .balance-panel p { margin-top: 10px; color: var(--muted-dark); font-size: .75rem; }
-.account-key { min-width: 0; padding: 22px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.account-key { display: flex; flex-direction: column; min-width: 0; padding: 18px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
 .account-key h2 { margin-bottom: 10px; font-size: .8125rem; }
-.account-key .endpoint-line { min-height: 50px; }
+.account-key .endpoint-line { min-height: 50px; margin-bottom: 14px; }
+.key-warning { display: flex; align-items: flex-start; gap: 8px; margin-top: auto; padding: 11px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); color: var(--muted); font-size: .75rem; line-height: 1.45; }
+.key-warning .symbol { width: 16px; height: 16px; margin-top: 1px; flex: none; color: var(--accent); }
 .account-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .sign-out { margin-left: auto; }
 .api-alert { display: grid; gap: 4px; margin-bottom: 14px; padding: 14px 18px; border: 1px solid var(--notice-line); border-left: 3px solid var(--notice-title); border-radius: 14px; background: var(--notice-bg); }
