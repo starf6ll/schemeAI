@@ -269,21 +269,14 @@ function setupMatrixRain() {
   let lastDraw = 0;
   let resizeFrame = 0;
   let scrollFrame = 0;
-  let bgRgb = [15, 15, 14];
   const colors = { head: '#8b96ff', trail: '#8b96ff' };
   const light = () => doc.dataset.theme === 'light';
   const pick = () => glyphs[(Math.random() * glyphs.length) | 0];
-  const rgb = (value) => {
-    const match = /^#?([0-9a-f]{6})$/i.exec(String(value).trim());
-    if (!match) return null;
-    return [0, 2, 4].map((offset) => parseInt(match[1].slice(offset, offset + 2), 16));
-  };
 
   const readColors = () => {
     const style = getComputedStyle(doc);
     colors.trail = style.getPropertyValue('--accent').trim() || '#8b96ff';
     colors.head = (light() ? colors.trail : style.getPropertyValue('--ink').trim()) || colors.trail;
-    bgRgb = rgb(style.getPropertyValue('--bg')) || bgRgb;
   };
   const reset = (column, initial = false) => {
     const rows = Math.max(1, Math.ceil(height / rowHeight));
@@ -377,18 +370,13 @@ function setupMatrixRain() {
   const onVisibility = () => { if (document.hidden) stop(); else start(); };
 
   // The rain is fixed to the viewport. As the home page scrolls down it fades
-  // out and the page background deepens; scrolling back to the top restores both.
+  // out; scrolling back to the top brings it back. The page background is left
+  // untouched in both themes.
   const updateScroll = () => {
     scrollFrame = 0;
     const span = Math.max(1, window.innerHeight * .9);
     const progress = Math.min(1, Math.max(0, window.scrollY / span));
     canvas.style.opacity = String(1 - progress);
-    const depth = progress * (light() ? .22 : 1);
-    const [r, g, b] = bgRgb.map((channel) => Math.round(channel * (1 - depth)));
-    const color = `rgb(${r} ${g} ${b})`;
-    doc.style.backgroundColor = color;
-    const topbar = document.querySelector('.topbar');
-    if (topbar) topbar.style.backgroundColor = color;
     if (progress >= .995) stop();
     else start();
   };
@@ -418,9 +406,6 @@ function setupMatrixRain() {
       removeEventListener('resize', queueResize);
       removeEventListener('scroll', onScroll);
       document.removeEventListener('visibilitychange', onVisibility);
-      doc.style.backgroundColor = '';
-      const topbar = document.querySelector('.topbar');
-      if (topbar) topbar.style.backgroundColor = '';
       layer.remove();
     },
   };
