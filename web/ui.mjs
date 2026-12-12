@@ -140,6 +140,10 @@ function setupTicker() {
   let running = false;
   let raf = 0;
   let last = 0;
+  let pressTimer = 0;
+  let pressItem = null;
+  let pressOrigin = null;
+  let pressHeld = false;
 
   const speed = () => Math.min(64, Math.max(24, half / 70));
   const draw = () => { track.style.transform = `translate3d(${-offset}px, 0, 0)`; };
@@ -196,18 +200,58 @@ function setupTicker() {
     if (item) setActive(item);
   };
   const onOut = (event) => {
-    if (event.pointerType === 'touch') return;
+    if (event.pointerType !== 'mouse') return;
     const item = event.target.closest('.ticker-item');
     if (!item) return;
     const next = event.relatedTarget?.closest?.('.ticker-item');
     if (next && next !== item) return;
     setActive(null);
   };
-  const onLeave = () => setActive(null);
+  const onLeave = (event) => {
+    if (event.pointerType === 'mouse') setActive(null);
+  };
+
+  // Phones get the hover state after a short press and hold: a regular tap
+  // stays passive, while holding an item slows the ticker and highlights it.
+  const cancelPress = () => {
+    if (pressTimer) clearTimeout(pressTimer);
+    pressTimer = 0;
+    pressItem = null;
+    pressOrigin = null;
+  };
+  const releasePress = () => {
+    cancelPress();
+    if (pressHeld) {
+      pressHeld = false;
+      setActive(null);
+    }
+  };
+  const onDown = (event) => {
+    if (event.pointerType === 'mouse') return;
+    const item = event.target.closest('.ticker-item');
+    if (!item) return;
+    releasePress();
+    pressItem = item;
+    pressOrigin = { x: event.clientX, y: event.clientY, id: event.pointerId };
+    pressTimer = setTimeout(() => {
+      pressTimer = 0;
+      if (!pressItem) return;
+      pressHeld = true;
+      setActive(pressItem);
+    }, 260);
+  };
+  const onMove = (event) => {
+    if (!pressItem || !pressOrigin || event.pointerId !== pressOrigin.id) return;
+    if (Math.hypot(event.clientX - pressOrigin.x, event.clientY - pressOrigin.y) > 10) releasePress();
+  };
   const onVisibility = () => sync();
   track.addEventListener('pointerover', onOver);
   track.addEventListener('pointerout', onOut);
   track.addEventListener('pointerleave', onLeave);
+  track.addEventListener('pointerdown', onDown, { passive: true });
+  addEventListener('pointermove', onMove, { passive: true });
+  addEventListener('pointerup', releasePress, { passive: true });
+  addEventListener('pointercancel', releasePress, { passive: true });
   document.addEventListener('visibilitychange', onVisibility);
   const observer = 'IntersectionObserver' in window ? new IntersectionObserver(([entry]) => {
     inView = entry.isIntersecting;
@@ -231,6 +275,11 @@ function setupTicker() {
       track.removeEventListener('pointerover', onOver);
       track.removeEventListener('pointerout', onOut);
       track.removeEventListener('pointerleave', onLeave);
+      track.removeEventListener('pointerdown', onDown);
+      removeEventListener('pointermove', onMove);
+      removeEventListener('pointerup', releasePress);
+      removeEventListener('pointercancel', releasePress);
+      cancelPress();
       track.style.transform = '';
       ticker.classList.remove('is-touching');
       active?.classList.remove('is-active');

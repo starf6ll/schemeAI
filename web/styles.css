@@ -207,7 +207,7 @@ code, pre { font-family: var(--mono); }
 .model-id:hover > span:first-child { text-decoration: underline; text-underline-offset: 2px; }
 .model-id:active { transform: scale(.98); }
 
-.ticker { position: relative; margin-top: clamp(22px, 3.4vw, 34px); overflow: hidden; border: 1px solid var(--line-dark); border-radius: 999px; background: var(--dark); color: var(--on-dark); }
+.ticker { position: relative; margin-top: clamp(22px, 3.4vw, 34px); overflow: hidden; border: 1px solid var(--line-dark); border-radius: 999px; background: var(--dark); color: var(--on-dark); user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .ticker::before, .ticker::after { content: ''; position: absolute; z-index: 2; top: 0; bottom: 0; width: clamp(34px, 7vw, 72px); pointer-events: none; }
 .ticker::before { left: 0; background: linear-gradient(90deg, var(--dark) 34%, transparent); }
 .ticker::after { right: 0; background: linear-gradient(270deg, var(--dark) 34%, transparent); }
