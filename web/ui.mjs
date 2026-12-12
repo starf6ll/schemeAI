@@ -142,8 +142,9 @@ function setupTicker() {
   let last = 0;
   let pressTimer = 0;
   let pressItem = null;
-  let pressOrigin = null;
   let pressHeld = false;
+  let drag = null;
+  let gliding = false;
 
   const speed = () => Math.min(64, Math.max(24, half / 70));
   const draw = () => { track.style.transform = `translate3d(${-offset}px, 0, 0)`; };
@@ -156,24 +157,24 @@ function setupTicker() {
   };
   const frame = (now) => {
     raf = 0;
-    if (!running) return;
+    if (!running || drag?.active) return;
     if (!last) last = now;
     const dt = Math.min((now - last) / 1000, .05);
     last = now;
     const goal = hovered ? 0 : speed();
-    const ease = 1 - Math.exp(-dt / (hovered ? .22 : .4));
+    const ease = 1 - Math.exp(-dt / (gliding ? 1.35 : hovered ? .22 : .4));
     velocity += (goal - velocity) * ease;
+    if (gliding && Math.abs(velocity - goal) < 6) gliding = false;
     if (hovered && Math.abs(velocity) < .08) velocity = 0;
     if (half) {
-      offset = (offset + velocity * dt) % half;
-      if (offset < 0) offset += half;
+      offset = ((offset + velocity * dt) % half + half) % half;
       draw();
     }
-    if (!hovered || velocity > 0) raf = requestAnimationFrame(frame);
+    if (!hovered || velocity > 0 || gliding) raf = requestAnimationFrame(frame);
     else { running = false; last = 0; }
   };
   const start = () => {
-    if (running || reducedMotion.matches || document.hidden) return;
+    if (running || drag?.active || reducedMotion.matches || document.hidden) return;
     running = true;
     last = 0;
     raf = requestAnimationFrame(frame);
@@ -213,11 +214,12 @@ function setupTicker() {
 
   // Phones get the hover state after a short press and hold: a regular tap
   // stays passive, while holding an item slows the ticker and highlights it.
+  // Holding and dragging scrubs the strip in either direction with inertia;
+  // the two identical groups keep the loop infinite.
   const cancelPress = () => {
     if (pressTimer) clearTimeout(pressTimer);
     pressTimer = 0;
     pressItem = null;
-    pressOrigin = null;
   };
   const releasePress = () => {
     cancelPress();
@@ -226,32 +228,116 @@ function setupTicker() {
       setActive(null);
     }
   };
+  const beginDrag = () => {
+    if (!drag || drag.active) return;
+    drag.active = true;
+    stop();
+    cancelPress();
+    pressHeld = false;
+    setActive(null);
+    ticker.classList.add('is-dragging');
+  };
+  const finishDrag = () => {
+    const wasDragging = Boolean(drag?.active);
+    const next = wasDragging ? drag.velocity : 0;
+    drag = null;
+    ticker.classList.remove('is-dragging');
+    if (wasDragging) {
+      velocity = Math.max(-1600, Math.min(1600, next));
+      gliding = Math.abs(velocity) > 30;
+      if (!gliding) velocity = 0;
+      start();
+    }
+    releasePress();
+  };
+  const cancelDrag = () => {
+    const wasDragging = Boolean(drag?.active);
+    drag = null;
+    ticker.classList.remove('is-dragging');
+    if (wasDragging) {
+      velocity = 0;
+      gliding = false;
+      start();
+    }
+    releasePress();
+  };
   const onDown = (event) => {
-    if (event.pointerType === 'mouse') return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    if (drag) {
+      drag = null;
+      ticker.classList.remove('is-dragging');
+    }
     const item = event.target.closest('.ticker-item');
-    if (!item) return;
+    drag = {
+      id: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startOffset: offset,
+      lastRaw: offset,
+      lastTime: performance.now(),
+      velocity: 0,
+      active: false,
+    };
+    if (event.pointerType === 'mouse' || !item) return;
     releasePress();
     pressItem = item;
-    pressOrigin = { x: event.clientX, y: event.clientY, id: event.pointerId };
     pressTimer = setTimeout(() => {
       pressTimer = 0;
-      if (!pressItem) return;
+      if (!pressItem || drag?.active) return;
       pressHeld = true;
       setActive(pressItem);
     }, 260);
   };
   const onMove = (event) => {
-    if (!pressItem || !pressOrigin || event.pointerId !== pressOrigin.id) return;
-    if (Math.hypot(event.clientX - pressOrigin.x, event.clientY - pressOrigin.y) > 10) releasePress();
+    if (!drag || event.pointerId !== drag.id) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (!drag.active) {
+      if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+        drag = null;
+        releasePress();
+        return;
+      }
+      if (Math.abs(dx) < 6 || Math.abs(dx) <= Math.abs(dy)) return;
+      beginDrag();
+      drag.lastRaw = drag.startOffset - dx;
+      drag.lastTime = performance.now();
+      drag.velocity = 0;
+    } else {
+      const now = performance.now();
+      const elapsed = Math.max(.001, (now - drag.lastTime) / 1000);
+      const raw = drag.startOffset - dx;
+      drag.velocity = (raw - drag.lastRaw) / elapsed;
+      drag.lastRaw = raw;
+      drag.lastTime = now;
+    }
+    if (half) {
+      offset = ((drag.startOffset - dx) % half + half) % half;
+      draw();
+    }
   };
-  const onVisibility = () => sync();
+  const onUp = (event) => {
+    if (drag && event.pointerId !== drag.id) return;
+    finishDrag();
+  };
+  const onCancel = (event) => {
+    if (drag && event.pointerId !== drag.id) return;
+    cancelDrag();
+  };
+  const onDragStart = (event) => event.preventDefault();
+  const onVisibility = () => {
+    if (document.hidden) cancelDrag();
+    sync();
+  };
   track.addEventListener('pointerover', onOver);
   track.addEventListener('pointerout', onOut);
   track.addEventListener('pointerleave', onLeave);
   track.addEventListener('pointerdown', onDown, { passive: true });
+  track.addEventListener('dragstart', onDragStart);
   addEventListener('pointermove', onMove, { passive: true });
-  addEventListener('pointerup', releasePress, { passive: true });
-  addEventListener('pointercancel', releasePress, { passive: true });
+  addEventListener('pointerup', onUp, { passive: true });
+  addEventListener('pointercancel', onCancel, { passive: true });
+  addEventListener('blur', cancelDrag);
   document.addEventListener('visibilitychange', onVisibility);
   const observer = 'IntersectionObserver' in window ? new IntersectionObserver(([entry]) => {
     inView = entry.isIntersecting;
@@ -276,10 +362,14 @@ function setupTicker() {
       track.removeEventListener('pointerout', onOut);
       track.removeEventListener('pointerleave', onLeave);
       track.removeEventListener('pointerdown', onDown);
+      track.removeEventListener('dragstart', onDragStart);
       removeEventListener('pointermove', onMove);
-      removeEventListener('pointerup', releasePress);
-      removeEventListener('pointercancel', releasePress);
+      removeEventListener('pointerup', onUp);
+      removeEventListener('pointercancel', onCancel);
+      removeEventListener('blur', cancelDrag);
       cancelPress();
+      drag = null;
+      gliding = false;
       track.style.transform = '';
       ticker.classList.remove('is-touching');
       active?.classList.remove('is-active');
