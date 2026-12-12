@@ -188,14 +188,14 @@ export function fallbackModel() {
 }
 
 // A Claude outage keeps the buyer on a model of comparable quality instead of the
-// cheap default: Fable and Opus fall back to GPT-6.2 Astra, Sonnet to GPT-6.2 Sol.
+// cheap default: Fable and Opus fall back to GPT-6.3 Astra, Sonnet to GPT-6.2 Sol.
 // Haiku and every other family keep the general default. An uncensored request
 // stays uncensored, because downgrading it would change the product. DeepSeek is
 // never used: its guardrails turn ordinary requests into refusals. When the chosen
 // fallback is the requested model there is nothing left to try, so the caller
 // returns a clean error instead of paying for a pricier model.
 const CLAUDE_FALLBACKS = [
-  [/^claude-(?:fable|opus)/i, 'gpt-6.2-astra'],
+  [/^claude-(?:fable|opus)/i, 'gpt-6.3-astra'],
   [/^claude-sonnet/i, 'gpt-6.2-sol'],
 ];
 

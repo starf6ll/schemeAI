@@ -53,6 +53,9 @@ let apiStatus = null;
 let authRequest;
 let feedbackTimer;
 const copyTimers = new WeakMap();
+let revealObserver;
+let tickerFx;
+let matrixFx;
 let selectedDocs = page === 'docs' ? location.hash : '';
 const w = () => words[lang];
 const context = () => ({ lang, mode, base, models, key });
@@ -66,7 +69,17 @@ function updateModels() {
   const rows = root.querySelector('[data-rows]');
   if (!rows) return;
   root.querySelector('[data-search]').value = query;
-  root.querySelector('[data-count]').textContent = String(matches.length);
+  const count = root.querySelector('[data-count]');
+  const nextCount = String(matches.length);
+  if (count.textContent !== nextCount) {
+    count.textContent = nextCount;
+    if (!reducedMotion.matches) {
+      count.animate([
+        { transform: 'scale(.84)', opacity: .55 },
+        { transform: 'none', opacity: 1 },
+      ], { duration: 260, easing: motionCurve });
+    }
+  }
   root.querySelector('[data-catalog-notice]').hidden = catalogSynced;
   rows.innerHTML = catalogRows(w(), matches);
 }
@@ -78,6 +91,344 @@ function appear(node, { distance = 6, duration = 240, delay = 0 } = {}) {
     { opacity: .7, transform: `translateY(${distance}px)` },
     { opacity: 1, transform: 'none' },
   ], { duration, delay, easing: motionCurve, fill: 'backwards' });
+}
+
+function syncThemeColor() {
+  const color = doc.dataset.theme === 'dark' ? '#0f0f0e' : '#f4f4ef';
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', color);
+}
+
+function setupReveal() {
+  revealObserver?.disconnect();
+  const nodes = [...root.querySelectorAll('[data-reveal]')];
+  if (!nodes.length) return;
+  for (const node of nodes) {
+    node.querySelectorAll('.step-list > li, .link-rows > .link-row, .faq-list > .faq-item').forEach((child, index) => child.style.setProperty('--i', String(index)));
+  }
+  if (!('IntersectionObserver' in window) || reducedMotion.matches) {
+    for (const node of nodes) node.classList.add('is-in');
+    return;
+  }
+  doc.classList.add('js');
+  revealObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      entry.target.classList.add('is-in');
+      revealObserver.unobserve(entry.target);
+    }
+  }, { rootMargin: '0px 0px -8% 0px', threshold: .12 });
+  for (const node of nodes) revealObserver.observe(node);
+}
+
+// The ticker keeps its own small physics loop: hovering bleeds the speed off
+// instead of freezing it, and leaving spins it back up from where it stopped.
+function setupTicker() {
+  tickerFx?.destroy();
+  tickerFx = null;
+  if (page !== 'home' || reducedMotion.matches) return;
+  const ticker = root.querySelector('[data-ticker]');
+  const track = ticker?.querySelector('.ticker-track');
+  const group = track?.querySelector('.ticker-group');
+  if (!ticker || !track || !group) return;
+
+  let half = 0;
+  let offset = 0;
+  let velocity = 0;
+  let active = null;
+  let hovered = false;
+  let inView = true;
+  let running = false;
+  let raf = 0;
+  let last = 0;
+
+  const speed = () => Math.min(64, Math.max(24, half / 70));
+  const draw = () => { track.style.transform = `translate3d(${-offset}px, 0, 0)`; };
+  const measure = () => {
+    const next = group.getBoundingClientRect().width;
+    if (!next) return;
+    half = next;
+    offset = offset % half;
+    draw();
+  };
+  const frame = (now) => {
+    raf = 0;
+    if (!running) return;
+    if (!last) last = now;
+    const dt = Math.min((now - last) / 1000, .05);
+    last = now;
+    const goal = hovered ? 0 : speed();
+    const ease = 1 - Math.exp(-dt / (hovered ? .22 : .4));
+    velocity += (goal - velocity) * ease;
+    if (hovered && Math.abs(velocity) < .08) velocity = 0;
+    if (half) {
+      offset = (offset + velocity * dt) % half;
+      if (offset < 0) offset += half;
+      draw();
+    }
+    if (!hovered || velocity > 0) raf = requestAnimationFrame(frame);
+    else { running = false; last = 0; }
+  };
+  const start = () => {
+    if (running || reducedMotion.matches || document.hidden) return;
+    running = true;
+    last = 0;
+    raf = requestAnimationFrame(frame);
+  };
+  const stop = () => {
+    running = false;
+    last = 0;
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+  };
+  const sync = () => { if (inView && !document.hidden) start(); else stop(); };
+  const setActive = (item) => {
+    if (item === active) return;
+    active?.classList.remove('is-active');
+    active = item;
+    ticker.classList.toggle('is-touching', Boolean(item));
+    item?.classList.add('is-active');
+    hovered = Boolean(item);
+    start();
+  };
+  const onOver = (event) => {
+    if (event.pointerType === 'touch') return;
+    const item = event.target.closest('.ticker-item');
+    if (item) setActive(item);
+  };
+  const onOut = (event) => {
+    if (event.pointerType === 'touch') return;
+    const item = event.target.closest('.ticker-item');
+    if (!item) return;
+    const next = event.relatedTarget?.closest?.('.ticker-item');
+    if (next && next !== item) return;
+    setActive(null);
+  };
+  const onLeave = () => setActive(null);
+  const onVisibility = () => sync();
+  track.addEventListener('pointerover', onOver);
+  track.addEventListener('pointerout', onOut);
+  track.addEventListener('pointerleave', onLeave);
+  document.addEventListener('visibilitychange', onVisibility);
+  const observer = 'IntersectionObserver' in window ? new IntersectionObserver(([entry]) => {
+    inView = entry.isIntersecting;
+    sync();
+  }, { threshold: 0 }) : null;
+  observer?.observe(ticker);
+  const resizeObserver = 'ResizeObserver' in window ? new ResizeObserver(measure) : null;
+  resizeObserver?.observe(group);
+  addEventListener('resize', measure, { passive: true });
+  document.fonts?.ready.then(measure).catch(() => {});
+  measure();
+  start();
+
+  tickerFx = {
+    destroy() {
+      stop();
+      observer?.disconnect();
+      resizeObserver?.disconnect();
+      removeEventListener('resize', measure);
+      document.removeEventListener('visibilitychange', onVisibility);
+      track.removeEventListener('pointerover', onOver);
+      track.removeEventListener('pointerout', onOut);
+      track.removeEventListener('pointerleave', onLeave);
+      track.style.transform = '';
+      ticker.classList.remove('is-touching');
+      active?.classList.remove('is-active');
+    },
+  };
+}
+
+// Matrix digital rain behind the home page: fixed glyph columns fall on a grid
+// with a fading tail behind each head. 30fps cap, capped DPR and column count;
+// reduced motion never sees it.
+function setupMatrixRain() {
+  matrixFx?.destroy();
+  matrixFx = null;
+  if (page !== 'home' || reducedMotion.matches) return;
+  const layer = document.createElement('div');
+  layer.className = 'rain-layer';
+  layer.setAttribute('aria-hidden', 'true');
+  const canvas = document.createElement('canvas');
+  canvas.className = 'matrix-rain';
+  canvas.setAttribute('aria-hidden', 'true');
+  const ctx = canvas.getContext('2d', { alpha: true });
+  if (!ctx) return;
+  layer.append(canvas);
+  document.body.prepend(layer);
+
+  // Half-width katakana, digits and a few code marks: the classic rain alphabet.
+  const glyphs = [...'ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789{}<>/+=*;:#$[]()|'];
+  let width = 0;
+  let height = 0;
+  let dpr = 1;
+  let fontSize = 14;
+  let rowHeight = 17;
+  let columns = [];
+  let running = false;
+  let raf = 0;
+  let lastDraw = 0;
+  let resizeFrame = 0;
+  let scrollFrame = 0;
+  let bgRgb = [15, 15, 14];
+  const colors = { head: '#8b96ff', trail: '#8b96ff' };
+  const light = () => doc.dataset.theme === 'light';
+  const pick = () => glyphs[(Math.random() * glyphs.length) | 0];
+  const rgb = (value) => {
+    const match = /^#?([0-9a-f]{6})$/i.exec(String(value).trim());
+    if (!match) return null;
+    return [0, 2, 4].map((offset) => parseInt(match[1].slice(offset, offset + 2), 16));
+  };
+
+  const readColors = () => {
+    const style = getComputedStyle(doc);
+    colors.trail = style.getPropertyValue('--accent').trim() || '#8b96ff';
+    colors.head = (light() ? colors.trail : style.getPropertyValue('--ink').trim()) || colors.trail;
+    bgRgb = rgb(style.getPropertyValue('--bg')) || bgRgb;
+  };
+  const reset = (column, initial = false) => {
+    const rows = Math.max(1, Math.ceil(height / rowHeight));
+    column.head = initial ? -2 + Math.random() * (rows + 2) : -4 - Math.random() * rows * .7;
+    column.speed = 4.5 + Math.random() * 7.5;
+    column.alpha = .55 + Math.random() * .4;
+    column.length = 8 + ((Math.random() * 16) | 0);
+    column.row = Math.floor(column.head);
+    column.glyphs = Array.from({ length: column.length }, pick);
+  };
+  const seed = () => {
+    fontSize = width < 560 ? 12 : width < 1100 ? 13 : 15;
+    rowHeight = Math.max(12, Math.round(fontSize * 1.18));
+    const spacing = Math.max(17, Math.round(fontSize * 1.55));
+    const count = Math.min(width < 560 ? 30 : 120, Math.max(8, Math.ceil(width / spacing)));
+    columns = Array.from({ length: count }, (_, index) => {
+      const column = { x: Math.round((index + .5) * (width / count)) };
+      reset(column, true);
+      return column;
+    });
+  };
+  const resize = () => {
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    width = window.innerWidth;
+    height = window.innerHeight;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    seed();
+    lastDraw = 0;
+  };
+  const frame = (now) => {
+    raf = 0;
+    if (!running) return;
+    raf = requestAnimationFrame(frame);
+    if (now - lastDraw < 33) return;
+    const dt = Math.min((now - lastDraw) / 1000, .08);
+    lastDraw = now;
+
+    ctx.clearRect(0, 0, width, height);
+    ctx.font = `500 ${fontSize}px "Cascadia Mono", "SFMono-Regular", Consolas, monospace`;
+    ctx.textBaseline = 'top';
+    const rows = Math.ceil(height / rowHeight);
+    const dim = light() ? .9 : 1;
+
+    for (const column of columns) {
+      column.head += column.speed * dt;
+      if (column.head > rows + column.length + 2) { reset(column); continue; }
+      const nextRow = Math.floor(column.head);
+      if (nextRow !== column.row) {
+        const diff = nextRow - column.row;
+        if (diff > 0) {
+          for (let k = 0; k < Math.min(diff, 4); k++) column.glyphs.unshift(pick());
+          column.glyphs.length = Math.min(column.glyphs.length, column.length);
+        } else {
+          column.glyphs = Array.from({ length: column.length }, pick);
+        }
+        column.row = nextRow;
+      }
+      for (let i = 0; i < column.length; i++) {
+        const row = column.row - i;
+        if (row < 0) break;
+        if (row > rows) continue;
+        const fade = 1 - i / column.length;
+        const alpha = (i === 0 ? .9 : .5 * fade * fade) * column.alpha * dim;
+        if (alpha < .02) break;
+        ctx.globalAlpha = Math.min(.95, alpha);
+        ctx.fillStyle = i === 0 ? colors.head : colors.trail;
+        ctx.fillText(column.glyphs[i] || column.glyphs[0], column.x, row * rowHeight);
+      }
+    }
+    ctx.globalAlpha = 1;
+  };
+  const start = () => {
+    if (running || reducedMotion.matches || document.hidden) return;
+    running = true;
+    lastDraw = 0;
+    raf = requestAnimationFrame(frame);
+  };
+  const stop = () => {
+    running = false;
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+  };
+  const queueResize = () => {
+    if (resizeFrame) return;
+    resizeFrame = requestAnimationFrame(() => { resizeFrame = 0; resize(); });
+  };
+  const onVisibility = () => { if (document.hidden) stop(); else start(); };
+
+  // The rain is fixed to the viewport. As the home page scrolls down it fades
+  // out and the page background deepens; scrolling back to the top restores both.
+  const updateScroll = () => {
+    scrollFrame = 0;
+    const span = Math.max(1, window.innerHeight * .9);
+    const progress = Math.min(1, Math.max(0, window.scrollY / span));
+    canvas.style.opacity = String(1 - progress);
+    const depth = progress * (light() ? .22 : 1);
+    const [r, g, b] = bgRgb.map((channel) => Math.round(channel * (1 - depth)));
+    const color = `rgb(${r} ${g} ${b})`;
+    doc.style.backgroundColor = color;
+    const topbar = document.querySelector('.topbar');
+    if (topbar) topbar.style.backgroundColor = color;
+    if (progress >= .995) stop();
+    else start();
+  };
+  const onScroll = () => {
+    if (!scrollFrame) scrollFrame = requestAnimationFrame(updateScroll);
+  };
+
+  addEventListener('resize', queueResize, { passive: true });
+  addEventListener('scroll', onScroll, { passive: true });
+  document.addEventListener('visibilitychange', onVisibility);
+  readColors();
+  resize();
+  updateScroll();
+  start();
+
+  matrixFx = {
+    refresh() {
+      readColors();
+      updateScroll();
+      // Let the old theme's trails fade instead of leaving a frozen two-tone frame.
+      lastDraw = 0;
+    },
+    destroy() {
+      stop();
+      if (resizeFrame) cancelAnimationFrame(resizeFrame);
+      if (scrollFrame) cancelAnimationFrame(scrollFrame);
+      removeEventListener('resize', queueResize);
+      removeEventListener('scroll', onScroll);
+      document.removeEventListener('visibilitychange', onVisibility);
+      doc.style.backgroundColor = '';
+      const topbar = document.querySelector('.topbar');
+      if (topbar) topbar.style.backgroundColor = '';
+      layer.remove();
+    },
+  };
+}
+
+function setupHomeFx() {
+  setupTicker();
+  setupMatrixRain();
 }
 
 function updateMode(panel, animate = false) {
@@ -123,6 +474,8 @@ function render() {
   updateModels();
   if (page === 'dashboard' && account) root.querySelector('[data-session]').innerHTML = accountView(w(), context(), account, key);
   updateDocLocation();
+  setupReveal();
+  setupHomeFx();
   if (!main.firstElementChild?.classList.contains('hero')) appear(main.firstElementChild, { distance: 4, duration: 200 });
 }
 
@@ -219,14 +572,38 @@ function feedback(message) {
   feedbackTimer = setTimeout(() => { toast.removeAttribute('data-visible'); announcement.textContent = ''; }, 2200);
 }
 
+// Phones on the plain-HTTP LAN preview have no navigator.clipboard, so the
+// hidden textarea fallback keeps the copy buttons working there too.
+function legacyCopy(text) {
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.setAttribute('aria-hidden', 'true');
+  Object.assign(area.style, { position: 'fixed', top: '0', left: '-9999px', opacity: '0' });
+  document.body.append(area);
+  area.select();
+  area.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  area.remove();
+  return ok;
+}
+
 async function copyText(button) {
+  const text = button.dataset.copy;
+  let ok = false;
   try {
-    await navigator.clipboard.writeText(button.dataset.copy);
-    clearTimeout(copyTimers.get(button));
-    button.dataset.copied = '';
-    copyTimers.set(button, setTimeout(() => { delete button.dataset.copied; }, 1600));
-    feedback(w().copied);
-  } catch { feedback(w().copyFailed); }
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch { ok = false; }
+  if (!ok) ok = legacyCopy(text);
+  if (!ok) { feedback(w().copyFailed); return; }
+  clearTimeout(copyTimers.get(button));
+  button.dataset.copied = '';
+  copyTimers.set(button, setTimeout(() => { delete button.dataset.copied; }, 1600));
+  feedback(w().copied);
 }
 
 function setFaq(button, expanded) {
@@ -241,14 +618,18 @@ function ripple(button, event) {
   const x = pointer ? event.clientX - rect.left : rect.width / 2;
   const y = pointer ? event.clientY - rect.top : rect.height / 2;
   const radius = Math.hypot(Math.max(x, rect.width - x), Math.max(y, rect.height - y));
-  button.querySelector('.ripple-ink')?.remove();
-  const circle = document.createElement('span');
-  circle.className = 'ripple-ink';
-  circle.setAttribute('aria-hidden', 'true');
-  Object.assign(circle.style, { width: `${2 * radius}px`, height: `${2 * radius}px`, left: `${x - radius}px`, top: `${y - radius}px` });
-  button.append(circle);
-  const animation = circle.animate([{ opacity: .8, transform: 'scale(.05)' }, { opacity: 0, transform: 'scale(1)' }], { duration: 420, easing: motionCurve });
-  animation.onfinish = () => circle.remove();
+  button.querySelector('.ripple-glow')?.remove();
+  const glow = document.createElement('span');
+  glow.className = 'ripple-glow';
+  glow.setAttribute('aria-hidden', 'true');
+  Object.assign(glow.style, { width: `${2 * radius}px`, height: `${2 * radius}px`, left: `${x - radius}px`, top: `${y - radius}px` });
+  button.append(glow);
+  const animation = glow.animate([
+    { opacity: 0, transform: 'scale(.04)' },
+    { opacity: .85, transform: 'scale(.38)', offset: .22 },
+    { opacity: 0, transform: 'scale(1)' },
+  ], { duration: 560, easing: motionCurve });
+  animation.onfinish = () => glow.remove();
 }
 
 root.addEventListener('pointerdown', (event) => {
@@ -289,6 +670,8 @@ root.addEventListener('click', (event) => {
   if (button.hasAttribute('data-theme-toggle')) {
     doc.dataset.theme = doc.dataset.theme === 'light' ? 'dark' : 'light';
     save('localStorage', 'freezer-theme', doc.dataset.theme);
+    syncThemeColor();
+    matrixFx?.refresh();
   }
   if (button.hasAttribute('data-language')) {
     lang = lang === 'ru' ? 'en' : 'ru';
@@ -332,10 +715,10 @@ root.addEventListener('input', (event) => {
 });
 
 async function start() {
-  if (page === 'models' || page === 'dashboard' || page === 'docs') {
-    // Keep the prerendered rows on-screen while loading the same local dataset for search.
-    try { models = (await import('/catalog-snapshot.mjs')).default; } catch { /* the unenhanced page still works */ }
-  }
+  syncThemeColor();
+  // Keep the prerendered rows on-screen while loading the same local dataset for
+  // search, language switches and the home page count.
+  try { models = (await import('/catalog-snapshot.mjs')).default; } catch { /* the unenhanced page still works */ }
   if (lang !== doc.lang) render();
   else updateMode(root.querySelector('[data-endpoint-panel]'));
   // The prerendered docs ship placeholders; a saved key is injected on load.
@@ -347,6 +730,9 @@ async function start() {
     updateDocLocation();
     addEventListener('hashchange', () => { selectedDocs = location.hash; updateDocLocation(); });
   }
+  setupReveal();
+  setupHomeFx();
+  reducedMotion.addEventListener?.('change', setupHomeFx);
   const main = root.querySelector('main');
   if (!main.querySelector('.hero')) {
     appear(main.firstElementChild);

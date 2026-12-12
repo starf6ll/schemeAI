@@ -735,10 +735,10 @@ test('a Sonnet outage falls back to GPT-6.2 Sol and does not bill the persona pr
 
 test('Claude keeps its tier on fallback while other families use the default', (t) => {
   fallbackFixture(t);
-  // Fable and Opus are the top Claude tiers: GPT-6.2 Astra matches them best.
-  assert.deepEqual(fallbackModelsFor('claude-fable-5-2'), ['gpt-6.2-astra']);
-  assert.deepEqual(fallbackModelsFor('claude-opus-5-5'), ['gpt-6.2-astra']);
-  assert.deepEqual(fallbackModelsFor('claude-opus-4-8'), ['gpt-6.2-astra']);
+  // Fable and Opus are the top Claude tiers: GPT-6.3 Astra matches them best.
+  assert.deepEqual(fallbackModelsFor('claude-fable-5-2'), ['gpt-6.3-astra']);
+  assert.deepEqual(fallbackModelsFor('claude-opus-5-5'), ['gpt-6.3-astra']);
+  assert.deepEqual(fallbackModelsFor('claude-opus-4-8'), ['gpt-6.3-astra']);
   // Sonnet stays one tier below, on GPT-6.2 Sol.
   assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5'), ['gpt-6.2-sol']);
   assert.deepEqual(fallbackModelsFor('claude-sonnet-5-5-high'), ['gpt-6.2-sol']);

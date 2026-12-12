@@ -4,7 +4,19 @@ export const words = {
   ru: {
     home: 'Главная', models: 'Модели', docs: 'Подключение', dashboard: 'Кабинет', skip: 'К содержимому',
     theme: 'Переключить тему', language: 'Switch to English', privacy: 'Конфиденциальность',
-    hero: ['Модели для', 'твоего кода'], intro: 'Подключи FreezerAI к Claude Code, Codex или другому клиенту. Один ключ для доступа к каталогу и балансу.',
+    hero: ['Все модели.', 'Один ключ.'], intro: 'FreezerAI подключает Claude Code, Codex и другие клиенты к одному API. Каталог, баланс и история запросов в одном кабинете.',
+    openDashboard: 'Открыть кабинет', browseModels: 'Смотреть модели', allModels: 'Все модели',
+    heroFactFamilies: 'Claude, GPT, Gemini и другие', heroFactBilling: 'оплата по токенам',
+    stepsTitle: 'Три шага до первого запроса',
+    steps: [
+      ['Получи ключ', 'Купи доступ на FunPay. Ключ придёт в заказе и подойдёт для кабинета и клиента.'],
+      ['Подключи клиент', 'Скопируй адрес API и шаблон для Claude Code, Codex, Cursor или другого клиента.'],
+      ['Отправляй запросы', 'Выбери ID модели в каталоге и работай из привычного редактора.'],
+    ],
+    bandLead: 'Не подписка. Просто токены.',
+    bandText: 'Платишь только за использованные токены. Баланс, история и множители моделей видны в кабинете.',
+    closingTitle: 'Первый запрос через минуту.',
+    closingText: 'Ключ и настройки готовы. Осталось подключить клиент.',
     modelTeaser: 'Найди нужную модель и скопируй её ID.', docsTeaser: 'Выбери клиент и скопируй настройки.',
     quick: 'Адрес API', quickIntro: 'Выбери формат, который поддерживает твой клиент.', protocol: 'Формат API', copy: 'Скопировать', copied: 'Скопировано', copyFailed: 'Не удалось скопировать. Выдели текст вручную.',
     faqTitle: 'Частые вопросы', faqs: [
@@ -34,7 +46,19 @@ export const words = {
   en: {
     home: 'Home', models: 'Models', docs: 'Setup', dashboard: 'Dashboard', skip: 'Skip to content',
     theme: 'Toggle theme', language: 'Переключить на русский', privacy: 'Privacy',
-    hero: ['Models for', 'your code'], intro: 'Connect FreezerAI to Claude Code, Codex, or another client. Use one key to access the model catalog and your balance.',
+    hero: ['Every model.', 'One key.'], intro: 'FreezerAI connects Claude Code, Codex, and other clients to one API. Catalog, balance, and request history in a single dashboard.',
+    openDashboard: 'Open dashboard', browseModels: 'Browse models', allModels: 'All models',
+    heroFactFamilies: 'Claude, GPT, Gemini, and more', heroFactBilling: 'pay per token',
+    stepsTitle: 'Three steps to your first request',
+    steps: [
+      ['Get a key', 'Buy access on FunPay. The key arrives in your order and works for the dashboard and your client.'],
+      ['Connect a client', 'Copy the API address and a ready template for Claude Code, Codex, Cursor, or another client.'],
+      ['Send requests', 'Pick a model ID in the catalog and work from your editor.'],
+    ],
+    bandLead: 'Not a subscription. Just tokens.',
+    bandText: 'You pay only for the tokens you use. Balance, history, and model multipliers stay visible in your dashboard.',
+    closingTitle: 'Your first request in a minute.',
+    closingText: 'The key and setup are ready. Connect your client.',
     modelTeaser: 'Find a model and copy its ID.', docsTeaser: 'Choose a client and copy its configuration.',
     quick: 'API address', quickIntro: 'Choose the format your client supports.', protocol: 'API format', copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select the text to copy it manually.',
     faqTitle: 'Common questions', faqs: [

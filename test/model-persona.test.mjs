@@ -29,7 +29,7 @@ test('displayName prefers the catalog name and falls back to the raw id', () => 
 
 test('currentLineup names the newest model of every family', () => {
   const lineup = currentLineup();
-  assert.match(lineup, /GPT 6\.2 Sol/);
+  assert.match(lineup, /GPT 6\.3 Astra/);
   assert.match(lineup, /Claude Sonnet 5\.5/);
   // GLM 5.3 is newer than GLM 5.2 even though the catalog lists 5.2 first.
   assert.match(lineup, /GLM 5\.3/);

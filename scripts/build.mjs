@@ -13,14 +13,17 @@ for (const file of ['styles.css', 'ui.mjs', 'views.mjs', 'content.mjs']) await c
 await writeFile('dist/catalog-snapshot.mjs', `export default ${JSON.stringify(context.models.map(({ id, name, multiplier, source }) => ({ id, name, multiplier, source })))};\n`);
 
 for (const page of Object.keys(pages)) {
-  const title = page === 'home' ? 'FreezerAI — модели для твоего кода' : `${words.ru[page] || words.ru.notFound} | FreezerAI`;
+  const title = page === 'home' ? 'FreezerAI — все модели, один ключ' : `${words.ru[page] || words.ru.notFound} | FreezerAI`;
   const filename = page === 'home' ? 'index' : page;
   const noindex = ['dashboard', '404'].includes(page) ? '<meta name="robots" content="noindex">' : '';
   await writeFile(`dist/${filename}.html`, `<!doctype html>
 <html lang="ru" data-theme="dark" data-page="${page}" data-api-base="${escape(context.base)}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="FreezerAI: каталог моделей, кабинет и инструкции по подключению клиентов через API.">${noindex}
+<meta name="theme-color" content="#0f0f0e"><meta name="color-scheme" content="dark light">
+<meta name="description" content="FreezerAI — один API-ключ для Claude, GPT, Gemini и других моделей. Каталог, баланс и история запросов в кабинете.">${noindex}
 <title>${escape(title)}</title><link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/fonts/manrope-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/manrope-latin.woff2" as="font" type="font/woff2" crossorigin>
 <script src="/preferences.js"></script><link rel="stylesheet" href="/styles.css"><script type="module" src="/ui.mjs"></script></head>
 <body><div id="site">${renderPage(page, context)}</div></body></html>\n`);
 }
