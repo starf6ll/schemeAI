@@ -2,12 +2,12 @@
   "name": "freezerai",
   "version": "0.1.0",
   "private": true,
-  "description": "FreezerAI OpenAI and Claude compatible API gateway for Vercel and Upstash Redis",
+  "description": "FreezerAI OpenAI and Claude compatible API gateway for Vercel/Upstash or a self-hosted VPS with local Redis",
   "type": "module",
   "scripts": {
     "dev": "npm run build && node scripts/preview.mjs",
     "start": "node server.mjs",
-    "lint": "node --check api/gateway.js && node --check lib/catalog.js && node --check lib/auth.js && node --check lib/notices.js && node --check lib/telegram.js && node --check lib/stats.js && node --check lib/upstream-health.js && node --check lib/telegram-format.js && node --check lib/confirm-gate.js && node --check lib/model-persona.js && node --check web/views.mjs && node --check web/ui.mjs && node --check scripts/build.mjs && node --check server.mjs",
+    "lint": "node --check api/gateway.js && node --check lib/catalog.js && node --check lib/auth.js && node --check lib/notices.js && node --check lib/telegram.js && node --check lib/stats.js && node --check lib/upstream-health.js && node --check lib/upstream-keys.js && node --check lib/redis.js && node --check lib/telegram-format.js && node --check lib/confirm-gate.js && node --check lib/model-persona.js && node --check web/views.mjs && node --check web/ui.mjs && node --check scripts/build.mjs && node --check scripts/migrate-redis.mjs && node --check scripts/set-webhook.mjs && node --check scripts/preview.mjs && node --check server.mjs",
     "build": "node scripts/build.mjs",
     "test": "node --test",
     "test:plugin": "python -m unittest discover -s funpay-plugin -p test_plugin.py"

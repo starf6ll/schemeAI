@@ -25,9 +25,12 @@
 | `CACHE_MULTIPLIER` | Необязательно; доля обычной цены, которой тарифицируется прочитанный из кэша промпт. По умолчанию `0.2`; перекрывается значением из Redis `config:cache-multiplier`, которое меняется из Telegram |
 | `ADMIN_CREDIT_SECRET` | Секрет для `POST /api/admin/credit`; нужен для плагина FunPay и ручных начислений |
 
-Не добавляй секреты в git. Для локальной проверки можно создать `.env.local` из `.env.example`.
+Не добавляй секреты в git. Для локальной проверки можно создать `.env` из `.env.example` (его читают `server.mjs`, `scripts/build.mjs` и скрипты VPS; на Vercel файла нет).
 
-`KV_REST_API_URL` и `KV_REST_API_TOKEN` — основные имена; старые `UPSTASH_REDIS_REST_URL` и `UPSTASH_REDIS_REST_TOKEN` продолжают работать как запасной вариант. Переменные `KV_URL`, `REDIS_URL` и `KV_REST_API_READ_ONLY_TOKEN` шлюзу не нужны: он обращается к базе по HTTPS REST, а не по TCP.
+База выбирается по окружению:
+
+- `REDIS_URL` (например `redis://:<пароль>@127.0.0.1:6379/0`) включает встроенный минимальный RESP2-клиент для локального Redis на VPS. Он поддерживает `GET/SET/DEL`, `EVAL`, списки, множества, хэши, `pipeline` и переподключение, поэтому отдельные npm-пакеты не нужны.
+- Если `REDIS_URL` пуст, используются `KV_REST_API_URL` и `KV_REST_API_TOKEN` (Vercel KV / Upstash REST); старые `UPSTASH_REDIS_REST_URL` и `UPSTASH_REDIS_REST_TOKEN` работают как запасной вариант. `KV_REST_API_READ_ONLY_TOKEN` не подходит: нужен токен с правом записи.
 
 ### Адреса и маршруты
 
@@ -66,17 +69,72 @@ Etage кэширует промпт и берёт за чтение из кэш�
 
 Стрим всегда завершается корректно: если upstream закрывает поток без чанка с `finish_reason`, шлюз дописывает терминальный чанк и `[DONE]` (для Anthropic — `message_delta`/`message_stop`). Без этого клиенты вроде OpenCode прерывают ответ ошибкой «stream ended without finish_reason».
 
-### VPS
+### VPS (основной вариант)
 
-На своём сервере шлюз и статика работают в одном процессе Node.js 22, база остаётся во внешнем Upstash. Нужны домен, Caddy и systemd.
+На своём сервере шлюз, статика, Telegram-бот и Redis работают на одной машине: Node.js 22 в systemd, Caddy как HTTPS-прокси, локальный Redis только на `127.0.0.1` с паролем и AOF. Upstash остаётся запасным вариантом для Vercel.
 
-1. Установи Node.js 22 и Caddy, создай пользователя `freezerai` и каталог `/opt/freezerai`.
-2. Скопируй репозиторий в `/opt/freezerai`, создай `.env` из [`.env.example`](.env.example), укажи `SITE_BASE_URL=https://твой-домен`, `PUBLIC_APP_URL=https://твой-домен`, `PORT=3000`, `HOST=127.0.0.1`, ключи Upstash, Etage и Telegram.
-3. Скопируй [`deploy/freezerai.service`](deploy/freezerai.service) в `/etc/systemd/system/`, выполни `sudo systemctl daemon-reload && sudo systemctl enable --now freezerai`.
-4. Замени домен в [`Caddyfile`](Caddyfile), скопируй его в `/etc/caddy/Caddyfile` и выполни `sudo systemctl reload caddy`.
-5. Обновляй сайт командой [`deploy.sh`](deploy.sh) (git pull, `npm ci`, сборка, рестарт).
+#### Первичная настройка
 
-Caddy отключает сжатие и буферизацию для `/v1/*` (`flush_interval -1`), иначе потоковые ответы приходят кусками с задержкой или обрываются. В `server.mjs` отключён `requestTimeout`, чтобы длинные ответы не обрывались на уровне Node. Telegram webhook после переезда нужно перерегистрировать на новый домен. Не забудь закрыть порт `3000` файрволом: наружу должен смотреть только Caddy.
+Нужен чистый Ubuntu 22.04/24.04 или Debian 12 с доменом, у которого A-запись указывает на IP сервера, и открытыми портами 22/80/443.
+
+```bash
+git clone https://github.com/starf6ll/schemeAI.git /opt/freezerai
+cd /opt/freezerai
+sudo ADMIN_CREDIT_SECRET='секрет из плагинов FunPay' \
+     TELEGRAM_BOT_TOKEN='токен бота' \
+     ETAGE_API_KEY='ключ Etage' \
+     bash deploy/setup-vps.sh api.example.com
+```
+
+`deploy/setup-vps.sh` идемпотентен: ставит пакеты, Caddy и Node.js 22, настраивает Redis (пароль генерируется сам и сохраняется в `.env`), создаёт пользователя `freezerai`, заполняет `.env`, делает `npm ci` и `npm run build`, ставит [`deploy/freezerai.service`](deploy/freezerai.service), открывает UFW только для SSH/80/443 и ждёт `/health`. Повторный запуск сохраняет существующий пароль Redis и заполненные секреты; `ADMIN_CREDIT_SECRET` лучше передать сразу, потому что он должен совпадать с `adminSecret` в `storage/plugins/freezerai_review_bonus.json` и `freezerai_review_guard.json` на ПК.
+
+После запуска проверь `.env` в `/opt/freezerai/.env` (права `640`, владелец `freezerai`): `SITE_BASE_URL` и `PUBLIC_APP_URL` должны быть `https://api.example.com`, `REDIS_URL=redis://:<пароль>@127.0.0.1:6379/0`, заполнены `ETAGE_API_KEY`/`ETAGE_API_KEYS`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `ADMIN_CREDIT_SECRET`. После правок: `sudo systemctl restart freezerai`.
+
+#### Перенос базы из Upstash в локальный Redis
+
+Старые ключи, балансы, история и статистика лежат в Upstash. Скрипт копирует все ключи (строки, списки, множества, хэши, zset) с типами и TTL, не печатает токены и не удаляет данные из источника. Его можно запускать несколько раз и на живой базе: ключи перезаписываются поверх.
+
+```bash
+cd /opt/freezerai
+SOURCE_KV_REST_API_URL='https://...upstash.io' \
+SOURCE_KV_REST_API_TOKEN='...' \
+node scripts/migrate-redis.mjs --dry-run
+
+# после проверки — реальный перенос
+SOURCE_KV_REST_API_URL='https://...upstash.io' \
+SOURCE_KV_REST_API_TOKEN='...' \
+node scripts/migrate-redis.mjs
+```
+
+Скрипт читает `REDIS_URL` из `.env` (или `TARGET_REDIS_URL`), поддерживает `--match <glob>` и `--chunk <1..200>`. Запускай его от пользователя `freezerai` или через `sudo -u freezerai`, чтобы `.env` читался с теми же правами. Пока идёт перенос, старый Vercel можно не трогать; после переноса новые запросы идут уже в локальный Redis. Если Vercel ещё работает и пишет в Upstash, повтори перенос непосредственно перед переключением трафика, затем выключи старый деплой, чтобы не было двух живых баз.
+
+#### Telegram webhook и плагины
+
+```bash
+cd /opt/freezerai
+node scripts/set-webhook.mjs --info   # посмотреть текущий webhook, токен не печатается
+node scripts/set-webhook.mjs          # зарегистрировать https://<домен>/api/telegram/webhook
+```
+
+`set-webhook.mjs` берёт `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` и `PUBLIC_APP_URL` из `.env` (или окружения) и не выводит токен. На ПК в плагинах FunPay Cardinal замени `apiBase` на новый домен: `storage/plugins/freezerai_review_bonus.json`, `freezerai_review_guard.json`; `adminSecret` в них должен совпадать с `ADMIN_CREDIT_SECRET`. Знания и ссылки ассистента (`freezerai_ai_assistant.json`, описания лотов) тоже стоит обновить на новый домен до повторного включения лотов.
+
+#### Обновления и проверка
+
+```bash
+cd /opt/freezerai && sudo bash deploy.sh       # git pull, npm ci, build, chown, restart, /health
+sudo bash deploy/healthcheck.sh api.example.com # локальный сервис, публичные страницы, API, webhook
+```
+
+`deploy.sh` работает и от root, и от `freezerai`; при необходимости сам выставляет владельца каталога. `deploy/healthcheck.sh` проверяет `/health`, страницы `/`, `/models`, `/docs`, `/dashboard`, `/privacy`, ответ `/v1/models` без ключа (должен быть 401/403, а не 402/5xx) и адрес Telegram webhook.
+
+Caddy отключает сжатие и буферизацию для `/v1/*` (`flush_interval -1`), иначе потоковые ответы приходят кусками с задержкой или обрываются. В `server.mjs` отключён `requestTimeout`, чтобы длинные ответы не обрывались на уровне Node. Redis слушает только `127.0.0.1`, порт `3000` закрыт файрволом: наружу смотрит только Caddy.
+
+#### Если что-то не запустилось
+
+- `systemctl status freezerai` и `journalctl -u freezerai -n 80 --no-pager` — ошибки Node и плагинов.
+- `systemctl status redis-server` и `redis-cli -a '<пароль>' --no-auth-warning ping` — локальная база.
+- `curl -i http://127.0.0.1:3000/health` — процесс слушает порт.
+- Публичный домен не открывается: проверь DNS A-запись и `ufw status`, затем `journalctl -u caddy -n 50 --no-pager`.
 
 [Условия Vercel Hobby](https://vercel.com/docs/plans/hobby) разрешают только личное некоммерческое использование. Для продажи доступа через FunPay нужен тариф или хостинг, разрешающий коммерческую эксплуатацию; VPS решает это ограничение.
 
@@ -90,7 +148,7 @@ Caddy отключает сжатие и буферизацию для `/v1/*` (
 
 ### Telegram
 
-После первого деплоя зарегистрируй webhook методом [`setWebhook`](https://core.telegram.org/bots/api#setwebhook) с URL `https://freezerai.vercel.app/api/telegram/webhook` и полем `secret_token`, совпадающим с `TELEGRAM_WEBHOOK_SECRET`. Только после регистрации отправь `/start`. Бот отвечает только владельцу с ID `1420898868`. Меню позволяет выпустить пачку ключей, посмотреть остаток, пополнить ключ, заблокировать или разблокировать его, а также изменить общий множитель списания.
+После деплоя зарегистрируй webhook командой `node scripts/set-webhook.mjs` (или методом [`setWebhook`](https://core.telegram.org/bots/api#setwebhook) с URL `https://<домен>/api/telegram/webhook` и полем `secret_token`, совпадающим с `TELEGRAM_WEBHOOK_SECRET`). Токен бота при этом нигде не печатается. Только после регистрации отправь `/start`. Бот отвечает только владельцу с ID `1420898868`. Меню позволяет выпустить пачку ключей, посмотреть остаток, пополнить ключ, заблокировать или разблокировать его, а также изменить общий множитель списания.
 
 Общий множитель списания хранится в Redis по ключу `config:charge-rate` и настраивается кнопкой «Множитель ×…» или командой `/rate`. Цена кэша хранится в `config:cache-multiplier` и настраивается кнопкой «Кэш ×…» или командой `/cache`: это доля от обычной цены, которой тарифицируется прочитанный из кэша промпт. Заблокировать и разблокировать ключ можно кнопками в меню либо командами `/block sk-…` и `/unblock sk-…`; в текущей схеме это один и тот же ключ для кабинета и API.
 

@@ -1,7 +1,16 @@
+import { existsSync } from 'node:fs';
 import { cp, mkdir, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { snapshotModels } from '../lib/catalog.js';
 import { words } from '../web/content.mjs';
 import { escape, pages, renderPage } from '../web/views.mjs';
+
+// deploy.sh and a manual `npm run build` on the VPS rely on .env for SITE_BASE_URL.
+// Existing process variables still win, and on Vercel there is no .env file.
+const envFile = resolve('.env');
+if (existsSync(envFile)) {
+  try { process.loadEnvFile(envFile); } catch { /* build with the current environment */ }
+}
 
 const base = (process.env.SITE_BASE_URL || 'https://freezerai.vercel.app').replace(/\/+$/, '');
 const context = { lang: 'ru', mode: 'openai', base, models: snapshotModels() };

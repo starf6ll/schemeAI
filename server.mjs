@@ -1,7 +1,17 @@
 import { createServer } from 'node:http';
+import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
-import gateway from './api/gateway.js';
+import { fileURLToPath } from 'node:url';
+
+// Local runs (and `sudo node server.mjs`) read the same .env file systemd uses.
+// On Vercel the file does not exist, so platform variables are left untouched.
+const envFile = fileURLToPath(new URL('./.env', import.meta.url));
+if (existsSync(envFile)) {
+  try { process.loadEnvFile(envFile); } catch (error) { console.warn(`Could not load ${envFile}: ${error.message}`); }
+}
+
+const { default: gateway } = await import('./api/gateway.js');
 
 const port = Number(process.env.PORT || 3000);
 const host = process.env.HOST || '127.0.0.1';
@@ -101,5 +111,6 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => {
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 10_000).unref();
+    import('./lib/redis.js').then(({ closeRedis }) => closeRedis()).catch(() => {});
   });
 }
